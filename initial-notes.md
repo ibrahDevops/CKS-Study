@@ -48,6 +48,16 @@
 | G4 | *Gap:* SBOM (9.5) | — | Supply Chain | 📝 written, lab ⏳ |
 | G5 | *Gap:* cosign + KubeLinter (9.6) | — | Supply Chain | 📝 written, lab ⏳ |
 
+### Hands-on lab plan (fresh cluster per major topic, easiest → hardest)
+| # | Major topic | Labs | Status |
+|---|---|---|---|
+| 1 | Cluster Hardening (`previous/` cluster) | RBAC 1–3 ✅ (Nov 28) · ServiceAccounts · API restrictions · kubeadm upgrade | 🔄 in progress |
+| 2 | Cluster Setup | NetworkPolicy · Secure Ingress · node metadata · verify binaries · kube-bench | ⏳ |
+| 3 | Supply Chain Security | footprint · kubesec/conftest/KubeLinter · Trivy · SBOM · cosign · OPA allow-list · ImagePolicyWebhook | ⏳ |
+| 4 | System Hardening | attack surface · AppArmor · seccomp | ⏳ |
+| 5 | Monitoring, Logging & Runtime | /proc + strace · immutability · Falco · audit logs | ⏳ |
+| 6 | Minimize Microservice Vulnerabilities | securityContext · PSS · Secrets · etcd encryption · multi-tenancy · OPA · gVisor · Cilium | ⏳ |
+
 🎓 **All chapters done.** Next: killercoda CKS scenarios → killer.sh session 1 → fix weak areas → killer.sh session 2 → exam.
 
 ---
@@ -239,8 +249,22 @@ aws ec2 authorize-security-group-ingress --group-id <sg-id> --protocol tcp --por
 ```
 
 ### 2.4 Lab hygiene
-- Reset the cluster before each new section (re-run the install scripts).
+- **One fresh cluster per major topic** (decided Nov 2026). Topic 1 (Cluster Hardening) uses `cluster-setup/previous/` so the kubeadm upgrade lab has something to upgrade; all others use `latest/`.
 - **Always stop your instances when you stop studying.**
+
+#### Rebuild: easiest = new EC2s
+`kubeadm reset` leaves weave behind (`/etc/cni/net.d`, `/var/lib/weave`, interfaces `weave`, `vethwe-*`, `vxlan-6784` and the OVS **`datapath`**, which `ip link delete` can't remove). Result on reinstall:
+```
+Waiting for weave-net to be ready...
+FATA: ... Inconsistent bridge state detected. Please do 'weave reset' and try again
+```
+→ Terminate the EC2s and create new ones (or reboot → `kubeadm reset -f` → reinstall). Same SG: all traffic within the SG, SSH + TCP 30000-40000 from my IP.
+
+```bash
+sudo -i                                   # on its own line!
+bash <(curl -s https://raw.githubusercontent.com/killer-sh/cks-course-environment/master/cluster-setup/previous/install_master.sh)
+```
+> ⚠️ `sudo -i bash <(curl ...)` → `bash: /dev/fd/63: No such file or directory`. The new login shell can't see the process-substitution fd. Become root first, then run the script.
 
 ---
 
@@ -1212,6 +1236,10 @@ k config use-context kubernetes-admin@kubernetes      # switch back!
 - `--client-certificate=jane-crt` → `could not stat client-certificate file`. It's a **typo** (`jane.crt`). Always `ls` first.
 - The `openssl req` warning `Can't load /root/.rnd into RNG` is harmless.
 - `spec.request` must be **one line** of base64 (`base64 -w 0`).
+- `k config set-context jane` only **edits** the context; it does **not** switch. `k get ns` still worked because I was still admin. Switch with `k config use-context jane`; check with `k config current-context`.
+- jane has only `get` on secrets in `red` → `k -n red get secrets` (= list) is Forbidden, `k -n red get secret s1` works. In `blue` (get+list) listing works.
+- Run a command as another context without switching: `k get pod --context kubernetes-admin@kubernetes`.
+- `kubectl create role` has no `--name` flag: the name is positional (`k create role red --verb=get --resource=secrets -n red`).
 
 #### Section summary
 - Roles / ClusterRoles
@@ -4424,6 +4452,9 @@ Quick lookup: **error message → section**. Every entry comes from my own lab.
 | `cilium-dbg status` → `Encryption: Disabled` | encryption.enabled not set / agents not restarted | 8.8 |
 | WireGuard on, but no UDP 51871 in tcpdump | Pods on same node, or SG blocks 51871 | 8.8 |
 | `cosign verify`: `no matching signatures` | Unsigned image / wrong key / signed tag vs digest | 9.6 |
+| `bash: /dev/fd/63: No such file or directory` | `sudo -i bash <(curl …)`; run `sudo -i` first | 2.4 |
+| `FATA: Inconsistent bridge state detected. Please do 'weave reset'` | Weave leftovers after `kubeadm reset` (OVS `datapath`) | 2.4 |
+| `kubectl create role`: `unknown flag: --name` | Name is positional | 6.2 |
 | `aa-`: command not found | Prefix only; install `apparmor-utils`, use Tab Tab | 7.1 |
 | `aa-genprof`: `Operation {'runbindable'} cannot have a source` / `Include file ... not found` | Shipped profiles unparseable by utils; move them aside | 7.1 |
 | Falco output has extra `container_id=… k8s_ns_name=…` fields | `append_output.suggested_output: true` in falco.yaml | 10.1 |
