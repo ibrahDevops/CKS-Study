@@ -1515,6 +1515,22 @@ Try it: `k label node cks-worker node-restriction.kubernetes.io/secure=true && k
 
 ---
 
+### 6.x Topic 1 review — lessons from my self-test (Nov 30)
+| Mistake / gap | Correct |
+|---|---|
+| `-subj "/CN=name=bob,group=dev"` → username becomes the whole string, no group | `-subj "/CN=bob/O=dev"` — **CN = user, O = group** (repeat `/O=` for more groups) |
+| `openssl req -out -text bob.csr` / `-noout subject` | Read with **`-in`**, every option needs a **dash**: `openssl req -in bob.csr -noout -subject` |
+| `--raw` on `set-context` | `--embed-certs` belongs on **`set-credentials`**; `--raw` belongs on **`config view`** |
+| Didn't know how to run as another user without switching | `k get pods --context bob` (one command only); check with `k config current-context` |
+| Custom Role when task said "built-in ClusterRole" | `k create rolebinding x --clusterrole=view --serviceaccount=default:default` — do **exactly** what the task says |
+| Reused RoleBinding name `read` | Names must be unique per ns; check `k get rolebinding <name> -o wide` before creating |
+| `curl -k` inside pod | Proper: `--cacert /run/secrets/kubernetes.io/serviceaccount/ca.crt` |
+| `users[0]` assumed admin | Users are a separate list from contexts. Select by name: `jsonpath='{.users[?(@.name=="kubernetes-admin")].user.client-key-data}'`. `get-contexts` shows contexts, not the `users[N]` order |
+| "403 = access denied" | **403 + system:anonymous** proves anonymous auth is **ON** (then RBAC denied). **401** = authN failed / anonymous OFF |
+| "kubelet won't be trusted" | kubelet's API connection uses certs (fine); the apiserver's **liveness/readiness/startup probes** (`/livez`, `/readyz`) are sent **without credentials** → 401 → restart; seen as rising **ATTEMPT** in `crictl ps` |
+
+**Bonus learned:** RBAC can bind a **group** from the cert's `O=` field: `k create rolebinding dev-view --clusterrole=view --group=dev -n default` → every user with `O=dev` gets access.
+
 ### 6.5 Upgrade Kubernetes (Update Frequently)
 
 #### Concept
