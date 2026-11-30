@@ -51,7 +51,7 @@
 ### Hands-on lab plan (fresh cluster per major topic, easiest → hardest)
 | # | Major topic | Labs | Status |
 |---|---|---|---|
-| 1 | Cluster Hardening (`previous/` cluster) | RBAC 1–3 ✅ (Nov 28) · ServiceAccounts · API restrictions · kubeadm upgrade | 🔄 in progress |
+| 1 | Cluster Hardening (`previous/` cluster) | RBAC 1–3 ✅ (Nov 28) · ServiceAccounts 1–3 ✅ · API restrictions (anon, manual curl, NodeRestriction) ✅ (Nov 30) · kubeadm upgrade ⏳ | 🔄 in progress |
 | 2 | Cluster Setup | NetworkPolicy · Secure Ingress · node metadata · verify binaries · kube-bench | ⏳ |
 | 3 | Supply Chain Security | footprint · kubesec/conftest/KubeLinter · Trivy · SBOM · cosign · OPA allow-list · ImagePolicyWebhook | ⏳ |
 | 4 | System Hardening | attack surface · AppArmor · seccomp | ⏳ |
@@ -1401,6 +1401,20 @@ curl https://<apiserver-ip>:6443                                       # SSL pro
 curl https://<apiserver-ip>:6443 --cacert ca                           # 403 anonymous
 curl https://<apiserver-ip>:6443 --cacert ca --cert crt --key key      # ✅ full API access
 ```
+Exam tip: print only names instead of the full JSON:
+```bash
+curl -s https://<apiserver-ip>:6443/api/v1/namespaces --cacert ca --cert crt --key key | jq -r '.items[].metadata.name'
+rm ca crt key        # admin key = full cluster access, don't leave it lying around
+```
+> If you added other users (jane), `users[0]` may not be admin. Check the order: `k config view -o jsonpath='{.users[*].name}'`.
+
+**My lab (Nov 30):** `--anonymous-auth=false` → `curl -k https://localhost:6443` = **401 Unauthorized** (anon off, rejected at authN). Default = **403 Forbidden system:anonymous** (anon on, RBAC blocks). The apiserver again went into a restart loop (scheduler/controller-manager attempts 2→4 within minutes) → reverted.
+
+| Response | Meaning |
+|---|---|
+| `401 Unauthorized` | Authentication failed (anonymous off / bad credentials) |
+| `403 Forbidden` + `system:anonymous` | Anonymous on, RBAC denies |
+| `403 Forbidden` + real user/SA | Authenticated, RBAC denies |
 
 #### Hands-on 4: Send an API request from outside
 Make the Kubernetes API reachable from outside and access it with kubectl (copy the kubeconfig).
@@ -1425,7 +1439,7 @@ openssl x509 -in /etc/kubernetes/pki/apiserver.crt -noout -text | grep -A1 "Subj
 # on the WORKER node
 export KUBECONFIG=/etc/kubernetes/kubelet.conf
 k get ns                                                     # Forbidden (kubelet ≠ admin)
-k get node                                                   # works
+k get node                                                   # video (old): works · my 1.37 cluster: Forbidden — "node 'cks-worker' cannot read all nodes, only its own Node object"
 k label node cks-master cks/test=yes                         # ❌ Forbidden: not its own node
 k label node cks-worker cks/test=yes                         # ✅ own node, normal label OK
 k label node cks-worker node-restriction.kubernetes.io/test=yes   # ❌ restricted prefix
@@ -1440,6 +1454,58 @@ Error from server (Forbidden): nodes "cks-worker" is forbidden: is not allowed t
 ```
 > The kubelet's identity is `system:node:<nodename>` (group `system:nodes`). The **Node authorizer** (`--authorization-mode=Node,...`) limits what it can read, and the **NodeRestriction admission plugin** limits what it can write.
 > Labels with the prefix `node-restriction.kubernetes.io/` can only be set by admins. Use them for isolation (`nodeSelector`), because a compromised kubelet can't set them on itself.
+
+#### Simple explanation (office analogy)
+- **apiserver** = reception · **worker node** = employee with a **badge** (kubelet.conf) · **node labels** = **room signs** · **pods with nodeSelector** = visitors who go to the room with the right sign.
+- **Without NodeRestriction:** a stolen badge (hacked worker) can repaint **any** room's sign → puts "Finance" on its own room → sensitive pods walk in.
+- **With NodeRestriction:** a badge can only change **its own** door sign, and `node-restriction.kubernetes.io/...` signs are **locked** (admin only) → use those for sensitive `nodeSelector`s.
+
+| Test | Office version | Result |
+|---|---|---|
+| `curl -k` no credentials | Stranger at reception | **403** anonymous, refused |
+| `--anonymous-auth=false` | Reception ignores anyone without a badge | **401** — and the kubelet's health probe (no badge) fails → restart loop |
+| curl with admin cert+key | Master key | Full access |
+| Pod SA token | Auto-issued visitor badge | `system:serviceaccount:default:accessor` |
+| `automountServiceAccountToken: false` | No badge for visitors who don't need one | No token mounted |
+| kubelet.conf on worker | Employee badge | Only its own room |
+
+#### Why locked labels in `nodeSelector` (worked example)
+Goal: payment pod must only run on hardened node `cks-worker`.
+
+**Option A — normal label (unsafe)**
+```bash
+k label node cks-worker secure=true
+```
+```yaml
+spec:
+  nodeSelector:
+    secure: "true"
+```
+Attack: hacked `worker-2` uses its kubelet creds → `k label node worker-2 secure=true` → **allowed** (a node may label itself) → payment pod can be scheduled on the hacked node.
+
+**Option B — locked label (safe)**
+```bash
+k label node cks-worker node-restriction.kubernetes.io/secure=true
+```
+```yaml
+spec:
+  nodeSelector:
+    node-restriction.kubernetes.io/secure: "true"
+```
+Attack: `k label node worker-2 node-restriction.kubernetes.io/secure=true` → **Forbidden** (NodeRestriction) → pod only ever lands on `cks-worker`.
+
+| Piece | Role |
+|---|---|
+| `nodeSelector` | Pod: "only nodes with this label" |
+| Normal label | Node can set it on itself → fakeable |
+| `node-restriction.kubernetes.io/` label | Admin only → not fakeable |
+| NodeRestriction | Admission plugin enforcing the lock |
+
+Try it: `k label node cks-worker node-restriction.kubernetes.io/secure=true && k run pay --image=nginx --overrides='{"spec":{"nodeSelector":{"node-restriction.kubernetes.io/secure":"true"}}}' && k get pod pay -o wide`
+
+**Takeaway:** Authentication = "who are you?" (fails → **401**). Authorization (RBAC + Node authorizer) = "what may you do?" (fails → **403**). Admission (NodeRestriction) = extra rules ("this sign is locked").
+
+**My lab (Nov 30):** steps 3/5/6 matched; on 1.37 even `k get nodes` is Forbidden for a node.
 
 #### Section summary
 - Outside → API, Pod → API, Node → API
