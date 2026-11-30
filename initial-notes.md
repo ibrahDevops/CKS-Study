@@ -1529,6 +1529,13 @@ Try it: `k label node cks-worker node-restriction.kubernetes.io/secure=true && k
 | "403 = access denied" | **403 + system:anonymous** proves anonymous auth is **ON** (then RBAC denied). **401** = authN failed / anonymous OFF |
 | "kubelet won't be trusted" | kubelet's API connection uses certs (fine); the apiserver's **liveness/readiness/startup probes** (`/livez`, `/readyz`) are sent **without credentials** → 401 → restart; seen as rising **ATTEMPT** in `crictl ps` |
 
+**Remove a user/context from kubeconfig** (context and user are separate entries — delete both):
+```bash
+k config delete-context bob && k config delete-user bob
+k config get-contexts && k config view -o jsonpath='{.users[*].name}'    # verify
+```
+> This only cleans **your kubeconfig**. The cert stays valid until expiry (no revocation) → to cut access, delete the RBAC binding too (`k delete rolebinding dev-view`). Don't `delete-cluster kubernetes` — admin uses it.
+
 **Bonus learned:** RBAC can bind a **group** from the cert's `O=` field: `k create rolebinding dev-view --clusterrole=view --group=dev -n default` → every user with `O=dev` gets access.
 
 ### 6.5 Upgrade Kubernetes (Update Frequently)
