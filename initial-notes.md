@@ -51,8 +51,8 @@
 ### Hands-on lab plan (fresh cluster per major topic, easiest → hardest)
 | # | Major topic | Labs | Status |
 |---|---|---|---|
-| 1 | Cluster Hardening (`previous/` cluster) | RBAC 1–3 ✅ (Nov 28) · ServiceAccounts 1–3 ✅ · API restrictions (anon, manual curl, NodeRestriction) ✅ (Nov 30) · kubeadm upgrade ⏳ | 🔄 in progress |
-| 2 | Cluster Setup | NetworkPolicy · Secure Ingress · node metadata · verify binaries · kube-bench | ⏳ |
+| 1 | Cluster Hardening (`previous/` cluster) | RBAC 1–3 ✅ (Nov 28) · ServiceAccounts 1–3 ✅ · API restrictions (anon, manual curl, NodeRestriction) ✅ · kubeadm upgrade (patch 1.37.1→1.37.3) ✅ (Nov 30) | ✅ done |
+| 2 | Cluster Setup (`latest/` cluster) | NetworkPolicy · Secure Ingress · node metadata · verify binaries · kube-bench | ⏭ next |
 | 3 | Supply Chain Security | footprint · kubesec/conftest/KubeLinter · Trivy · SBOM · cosign · OPA allow-list · ImagePolicyWebhook | ⏳ |
 | 4 | System Hardening | attack surface · AppArmor · seccomp | ⏳ |
 | 5 | Monitoring, Logging & Runtime | /proc + strace · immutability · Falco · audit logs | ⏳ |
@@ -1589,6 +1589,15 @@ k get node                                           # both on new version
 ```
 > ⚠️ Since 2023 the k8s apt repo (`pkgs.k8s.io`) is **one repo per minor version**. If `apt-cache madison kubeadm` doesn't show the new minor, update the URL in `/etc/apt/sources.list.d/kubernetes.list` first. (My worker already has both v1.36 and v1.37 repos listed.)
 > Version strings look like `1.37.1-1.1`. Copy them from `apt-cache madison`.
+
+#### My lab (Nov 30): patch upgrade 1.37.1 → 1.37.3
+- 1.38 didn't exist yet → `apt-get update` gave **`403 Forbidden` … `v1.38/deb/InRelease` … `is not signed`**. pkgs.k8s.io answers **403 (not 404)** for a non-existent minor repo → the cluster was already on the newest minor; practised a **patch** upgrade instead (same procedure).
+- `/etc/apt/sources.list.d/kubernetes.list` had **two lines (v1.37 + v1.36)**: one repo per minor, each with its own keyring. The target minor's line must be present before `apt-cache madison kubeadm` shows it.
+- Undo a wrong repo edit: `sed -i 's/v1.38/v1.37/; s/1-38/1-37/' /etc/apt/sources.list.d/kubernetes.list` (the keyring filename contains the minor too).
+- `kubelet version` → `unknown command` → use `kubelet --version`.
+- Worker flow that worked: `apt-mark unhold kubeadm && apt-get install -y kubeadm=1.37.3-1.1 && apt-mark hold kubeadm` → `kubeadm upgrade node` → kubelet+kubectl same way → kubelet restarted by needrestart (otherwise `systemctl daemon-reload && systemctl restart kubelet`).
+- ⚠️ Exam: **drain before / uncordon after** each node (`k drain <node> --ignore-daemonsets`, `k uncordon <node>`), and check `k get nodes` shows no `SchedulingDisabled`.
+- Result: both nodes `v1.37.3` ✅
 
 #### Section summary
 - Why upgrade frequently
@@ -4518,6 +4527,8 @@ Quick lookup: **error message → section**. Every entry comes from my own lab.
 | `cilium-dbg status` → `Encryption: Disabled` | encryption.enabled not set / agents not restarted | 8.8 |
 | WireGuard on, but no UDP 51871 in tcpdump | Pods on same node, or SG blocks 51871 | 8.8 |
 | `cosign verify`: `no matching signatures` | Unsigned image / wrong key / signed tag vs digest | 9.6 |
+| `apt-get update`: `403 Forbidden` on `…/v1.3x/deb/InRelease` | That minor's repo doesn't exist (not released) | 6.5 |
+| `kubelet version`: `unknown command` | Use `kubelet --version` | 6.5 |
 | `bash: /dev/fd/63: No such file or directory` | `sudo -i bash <(curl …)`; run `sudo -i` first | 2.4 |
 | `FATA: Inconsistent bridge state detected. Please do 'weave reset'` | Weave leftovers after `kubeadm reset` (OVS `datapath`) | 2.4 |
 | `kubectl create role`: `unknown flag: --name` | Name is positional | 6.2 |
