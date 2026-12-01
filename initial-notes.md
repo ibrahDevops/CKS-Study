@@ -52,7 +52,7 @@
 | # | Major topic | Labs | Status |
 |---|---|---|---|
 | 1 | Cluster Hardening (`previous/` cluster) | RBAC 1–3 ✅ (Nov 28) · ServiceAccounts 1–3 ✅ · API restrictions (anon, manual curl, NodeRestriction) ✅ · kubeadm upgrade (patch 1.37.1→1.37.3) ✅ (Nov 30) | ✅ done |
-| 2 | Cluster Setup (`latest/` cluster) | NetworkPolicy · Secure Ingress · node metadata · verify binaries · kube-bench | ⏭ next |
+| 2 | Cluster Setup (`latest/` cluster) | NetworkPolicy 1–3 ✅ (Dec 1) · Secure Ingress · node metadata · verify binaries · kube-bench | 🔄 in progress |
 | 3 | Supply Chain Security | footprint · kubesec/conftest/KubeLinter · Trivy · SBOM · cosign · OPA allow-list · ImagePolicyWebhook | ⏳ |
 | 4 | System Hardening | attack surface · AppArmor · seccomp | ⏳ |
 | 5 | Monitoring, Logging & Runtime | /proc + strace · immutability · Falco · audit logs | ⏳ |
@@ -629,6 +629,25 @@ ingress:
 ```
 Note: `podSelector` is **not** prefixed with `-`. That makes it the **same** element as `namespaceSelector` → AND. Putting `-` before it would make it OR and open access far wider.
 </details>
+
+#### Simple explanation: houses and doors (Topic 2 lab, Dec 1)
+- Every pod = a **house** with an **exit door** (egress) and an **entry door** (ingress).
+- `default-deny` = lock both doors on every house in the namespace.
+- For a visit **A → B** you need **two** open doors: A's **exit** (`egress` on A, `to:` B) **and** B's **entry** (`ingress` on B, `from:` A).
+- Always ask: **"Who is walking, and where to?"** Walker = egress/`to:`, destination = ingress/`from:`.
+- Cross-namespace address: `curl <svc>.<namespace>` (e.g. `cassandra.cassandra`). Short names only resolve inside the same namespace → `curl: (6) Could not resolve host`.
+
+#### My mistakes (Dec 1)
+| Mistake | Lesson |
+|---|---|
+| Named the policy `default-deny-all`, task said `deny` | Use the exact names from the task |
+| Only egress on frontend → still timeout | Default-deny on both sides → need egress on sender **and** ingress on receiver |
+| Cross-ns: ingress **from** cassandra in default + egress **to** default in cassandra | Direction reversed. Sender (backend) = egress `to:` ns cassandra; receiver (cassandra) = ingress `from:` ns default |
+| `curl cassandra` from default → `Could not resolve host` | Use `cassandra.cassandra` |
+| Correct policies, still timeout | Pod image typo `ginx` → `ImagePullBackOff`, Service had no endpoints. **Check the target first:** `k get pod -o wide -n <ns> && k get endpoints <svc> -n <ns>` |
+| Test pod "other" created without `-n other` → landed in default → curl worked | Almost every command needs `-n`; verify with `k get pod -A \| grep <name>` |
+
+Result: backend → `cassandra.cassandra` ✅ · pod in ns `other` → timeout ✅
 
 #### NetworkPolicy debugging checklist
 ```bash
@@ -4552,6 +4571,8 @@ Quick lookup: **error message → section**. Every entry comes from my own lab.
 | `cosign verify`: `no matching signatures` | Unsigned image / wrong key / signed tag vs digest | 9.6 |
 | `apt-get update`: `403 Forbidden` on `…/v1.3x/deb/InRelease` | That minor's repo doesn't exist (not released) | 6.5 |
 | `kubelet version`: `unknown command` | Use `kubelet --version` | 6.5 |
+| NetworkPolicy looks right but curl times out | Target pod not running / Service has no endpoints | 5.1 |
+| `curl: (6) Could not resolve host: <svc>` across namespaces | Use `<svc>.<namespace>` | 5.1 |
 | `bash: /dev/fd/63: No such file or directory` | `sudo -i bash <(curl …)`; run `sudo -i` first | 2.4 |
 | `FATA: Inconsistent bridge state detected. Please do 'weave reset'` | Weave leftovers after `kubeadm reset` (OVS `datapath`) | 2.4 |
 | `kubectl create role`: `unknown flag: --name` | Name is positional | 6.2 |
