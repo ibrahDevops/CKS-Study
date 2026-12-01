@@ -52,7 +52,7 @@
 | # | Major topic | Labs | Status |
 |---|---|---|---|
 | 1 | Cluster Hardening (`previous/` cluster) | RBAC 1–3 ✅ (Nov 28) · ServiceAccounts 1–3 ✅ · API restrictions (anon, manual curl, NodeRestriction) ✅ · kubeadm upgrade (patch 1.37.1→1.37.3) ✅ (Nov 30) | ✅ done |
-| 2 | Cluster Setup (`latest/` cluster) | NetworkPolicy 1–3 ✅ · Secure Ingress 1–2 ✅ (Dec 1) · node metadata · verify binaries · kube-bench | 🔄 in progress |
+| 2 | Cluster Setup (`latest/` cluster) | NetworkPolicy 1–3 ✅ · Secure Ingress 1–2 ✅ · node metadata 1–2 ✅ · verify binaries 1–2 ✅ (Dec 1) · kube-bench | 🔄 in progress |
 | 3 | Supply Chain Security | footprint · kubesec/conftest/KubeLinter · Trivy · SBOM · cosign · OPA allow-list · ImagePolicyWebhook | ⏳ |
 | 4 | System Hardening | attack surface · AppArmor · seccomp | ⏳ |
 | 5 | Monitoring, Logging & Runtime | /proc + strace · immutability · Falco · audit logs | ⏳ |
@@ -989,6 +989,19 @@ kubectl label pod <pod> role=metadata-accessor      # this pod can reach metadat
 
 ---
 
+#### My lab (Dec 1)
+- Pod (no label, no policy) → **got an IMDSv2 token and the full metadata list** (`identity-credentials/`, `iam`, `public-ipv4` …) → my EC2s allow hop limit ≥ 2 → real risk.
+- After `cloud-metadata-deny` → `token: []` ✅ · normal egress `https://kubernetes.io` → `200` ✅
+- After `cloud-metadata-allow` (`role=metadata-accessor`) → labelled pod gets metadata again ✅ (policies are **additive**: deny-policy's "all except metadata" + allow-policy's "metadata" = everything)
+- Node test printed nothing → `$TOKEN` empty in that shell (`echo "[$TOKEN]"`); the `-s` flag hides errors.
+
+Test one-liner (unlabelled pod):
+```bash
+k run meta --image=curlimages/curl --restart=Never -it --rm -- sh -c 'T=$(curl -s -m3 -X PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 60"); echo "token: [$T]"; curl -s -m3 -H "X-aws-ec2-metadata-token: $T" http://169.254.169.254/latest/meta-data/'
+```
+
+---
+
 ### 5.5 CIS Benchmarks (kube-bench)
 
 #### Concept
@@ -1103,6 +1116,48 @@ sha512sum /proc/1843/root/usr/local/bin/kube-apiserver >> compare
 cut -d' ' -f1 compare | uniq
 ```
 > 💡 `/proc/<PID>/root/` = the root filesystem **as the process sees it**, so you can reach inside any container from the host. You'll use this trick again in runtime security.
+
+#### Step-by-step (my lab, Dec 1) — verify kubectl + the RUNNING kube-apiserver
+```bash
+# 1. exact version (client + server)
+kubectl version                                   # v1.37.1
+
+# 2. download binary + official checksum (any version works via dl.k8s.io, even if the website only shows the latest)
+curl -LO https://dl.k8s.io/release/v1.37.1/bin/linux/amd64/kubectl && curl -LO https://dl.k8s.io/release/v1.37.1/bin/linux/amd64/kubectl.sha512
+file kubectl                                      # must say "ELF 64-bit ... executable" (not HTML = wrong URL)
+
+# 3. verify download (TWO spaces between hash and filename)
+echo "$(cat kubectl.sha512)  kubectl" | sha512sum --check     # kubectl: OK
+
+# 4. compare with installed binary
+sha512sum kubectl $(which kubectl)                # identical hashes ✅
+
+# 5. same for kube-apiserver (binary only, no need for the 350MB tarball)
+curl -LO https://dl.k8s.io/release/v1.37.1/bin/linux/amd64/kube-apiserver && curl -LO https://dl.k8s.io/release/v1.37.1/bin/linux/amd64/kube-apiserver.sha512
+echo "$(cat kube-apiserver.sha512)  kube-apiserver" | sha512sum --check
+
+# 6. find the RUNNING apiserver process (image is distroless → no kubectl exec)
+pgrep kube-apiserver                              # → PID, e.g. 9559
+
+# 7. look into the container's filesystem through the host's /proc
+ls /proc/9559/root/                               # = container's /
+ls -l /proc/9559/exe                              # → the running binary
+find /proc/9559/root/ -name kube-apiserver 2>/dev/null   # → /proc/9559/root/usr/local/bin/kube-apiserver
+
+# 8. compare
+sha512sum kube-apiserver /proc/9559/root/usr/local/bin/kube-apiserver   # identical ✅
+```
+**/proc/<PID>/ cheat sheet**
+| Path | Shows |
+|---|---|
+| `root/` | Process/container filesystem |
+| `exe` | Running binary |
+| `cmdline` | Full command + flags |
+| `environ` | Env vars (`tr '\0' '\n'`) |
+| `fd/` | Open files/sockets |
+| `status` | User, capabilities (`CapEff`), `Seccomp`, `NoNewPrivs` |
+
+> Same method works for any control-plane component: `pgrep kube-scheduler`, `pgrep etcd`, `pgrep kubelet` (kubelet runs on the host → just `sha512sum $(which kubelet)`).
 
 #### Section summary
 - Hashes of files
