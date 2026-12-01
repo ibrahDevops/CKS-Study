@@ -52,8 +52,8 @@
 | # | Major topic | Labs | Status |
 |---|---|---|---|
 | 1 | Cluster Hardening (`previous/` cluster) | RBAC 1–3 ✅ (Nov 28) · ServiceAccounts 1–3 ✅ · API restrictions (anon, manual curl, NodeRestriction) ✅ · kubeadm upgrade (patch 1.37.1→1.37.3) ✅ (Nov 30) | ✅ done |
-| 2 | Cluster Setup (`latest/` cluster) | NetworkPolicy 1–3 ✅ · Secure Ingress 1–2 ✅ · node metadata 1–2 ✅ · verify binaries 1–2 ✅ (Dec 1) · kube-bench | 🔄 in progress |
-| 3 | Supply Chain Security | footprint · kubesec/conftest/KubeLinter · Trivy · SBOM · cosign · OPA allow-list · ImagePolicyWebhook | ⏳ |
+| 2 | Cluster Setup (`latest/` cluster) | NetworkPolicy 1–3 · Secure Ingress 1–2 · node metadata 1–2 · verify binaries 1–2 · kube-bench (1.1.12 + profiling ×3) — all ✅ Dec 1 | ✅ done |
+| 3 | Supply Chain Security (`latest/` cluster) ⏭ next | footprint · kubesec/conftest/KubeLinter · Trivy · SBOM · cosign · OPA allow-list · ImagePolicyWebhook | ⏳ |
 | 4 | System Hardening | attack surface · AppArmor · seccomp | ⏳ |
 | 5 | Monitoring, Logging & Runtime | /proc + strace · immutability · Falco · audit logs | ⏳ |
 | 6 | Minimize Microservice Vulnerabilities | securityContext · PSS · Secrets · etcd encryption · multi-tenancy · OPA · gVisor · Cilium | ⏳ |
@@ -1063,6 +1063,36 @@ kube-bench run --targets master --check 1.1.12      # [PASS]
 | File permissions/ownership | `chmod 600` / `chown root:root` on manifests and kubeconfigs |
 
 > 💡 **Exam tip:** back up the manifest before editing (`cp /etc/kubernetes/manifests/kube-apiserver.yaml ~/`), then `watch crictl ps` until the apiserver comes back. Re-run the single `--check` to confirm.
+
+#### My lab (Dec 1)
+```bash
+# run (Docker on the master) — mount the kubeconfig so the k8s version is auto-detected
+docker run --pid=host -v /etc:/etc:ro -v /var:/var:ro -v /root/.kube:/root/.kube:ro -t aquasec/kube-bench:latest run --targets=master
+# alternative without docker: Job
+k apply -f https://raw.githubusercontent.com/aquasecurity/kube-bench/main/job-master.yaml && k logs job/kube-bench
+```
+> ⚠️ Without the kubeconfig mount: `Warning: Kubernetes version was not auto-detected ... Assuming default version 1.18` → old benchmark, check numbers may differ from the real cluster version.
+
+**FAILs found:** 1.2.6 kubelet-certificate-authority · 1.2.18 / 1.3.2 / 1.4.1 profiling · 1.2.19–22 audit-log flags.
+
+| FAIL | Fix | Done |
+|---|---|---|
+| 1.1.12 etcd dir ownership | `useradd etcd && chown etcd:etcd /var/lib/etcd` (only the dir itself is checked; etcd runs as root so it keeps working) | ✅ PASS |
+| 1.2.18 apiserver profiling | `--profiling=false` | ✅ PASS |
+| 1.3.2 controller-manager profiling | `--profiling=false` | ✅ PASS |
+| 1.4.1 scheduler profiling | `--profiling=false` | ✅ PASS |
+| 1.2.19–22 audit logs | `--audit-policy-file`, `--audit-log-path`, `--audit-log-maxage=30`, `--audit-log-maxbackup=10`, `--audit-log-maxsize=100` + volumes | ⏭ Topic 5 (10.3) |
+| 1.2.6 kubelet-certificate-authority | Needs kubelet serving certs signed by cluster CA — otherwise breaks logs/exec | ❌ skipped on purpose |
+
+Add a flag to all three components safely:
+```bash
+mkdir -p ~/bak && cp /etc/kubernetes/manifests/*.yaml ~/bak/
+sed -i 's/- kube-apiserver$/- kube-apiserver\n    - --profiling=false/' /etc/kubernetes/manifests/kube-apiserver.yaml
+sed -i 's/- kube-controller-manager$/- kube-controller-manager\n    - --profiling=false/' /etc/kubernetes/manifests/kube-controller-manager.yaml
+sed -i 's/- kube-scheduler$/- kube-scheduler\n    - --profiling=false/' /etc/kubernetes/manifests/kube-scheduler.yaml
+grep -n profiling /etc/kubernetes/manifests/*.yaml && watch crictl ps    # new containers, ATTEMPT 0, no loop
+```
+**Why profiling=false:** disables Go `/debug/pprof` endpoints that leak internal performance/debug info.
 
 #### Section summary
 - What CIS Benchmarks are
@@ -4657,6 +4687,7 @@ Quick lookup: **error message → section**. Every entry comes from my own lab.
 | `curl: (35) ... wrong version number` | HTTPS to an HTTP port | 5.3 |
 | `local SSL certificate default/<x> was not found. Using default certificate` | Ingress `secretName` wrong | 5.3 |
 | `certificate relies on legacy Common Name field, use SANs instead` | Cert without SAN | 5.3 |
+| kube-bench: `Kubernetes version was not auto-detected ... Assuming default version 1.18` | No kubeconfig in container; add `-v /root/.kube:/root/.kube:ro` | 5.5 |
 | `bash: /dev/fd/63: No such file or directory` | `sudo -i bash <(curl …)`; run `sudo -i` first | 2.4 |
 | `FATA: Inconsistent bridge state detected. Please do 'weave reset'` | Weave leftovers after `kubeadm reset` (OVS `datapath`) | 2.4 |
 | `kubectl create role`: `unknown flag: --name` | Name is positional | 6.2 |
