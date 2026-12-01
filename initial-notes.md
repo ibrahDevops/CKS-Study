@@ -52,7 +52,7 @@
 | # | Major topic | Labs | Status |
 |---|---|---|---|
 | 1 | Cluster Hardening (`previous/` cluster) | RBAC 1–3 ✅ (Nov 28) · ServiceAccounts 1–3 ✅ · API restrictions (anon, manual curl, NodeRestriction) ✅ · kubeadm upgrade (patch 1.37.1→1.37.3) ✅ (Nov 30) | ✅ done |
-| 2 | Cluster Setup (`latest/` cluster) | NetworkPolicy 1–3 ✅ (Dec 1) · Secure Ingress · node metadata · verify binaries · kube-bench | 🔄 in progress |
+| 2 | Cluster Setup (`latest/` cluster) | NetworkPolicy 1–3 ✅ · Secure Ingress 1–2 ✅ (Dec 1) · node metadata · verify binaries · kube-bench | 🔄 in progress |
 | 3 | Supply Chain Security | footprint · kubesec/conftest/KubeLinter · Trivy · SBOM · cosign · OPA allow-list · ImagePolicyWebhook | ⏳ |
 | 4 | System Hardening | attack surface · AppArmor · seccomp | ⏳ |
 | 5 | Monitoring, Logging & Runtime | /proc + strace · immutability · Falco · audit logs | ⏳ |
@@ -873,6 +873,32 @@ Check `subject:` in the output:
 - A 404 with the fake cert = request didn't match any rule (wrong host header).
 
 ---
+
+#### My lab (Dec 1) — mistakes & lessons
+| Symptom | Cause | Fix |
+|---|---|---|
+| `curl http://<ip>:<http-nodeport>` → controller 404 | Called `/`; no rule for root | Call `/service1`, `/service2` |
+| Paths routed but backend 404 | Backend gets `/service1` | `nginx.ingress.kubernetes.io/rewrite-target: /` |
+| `cannot unmarshal object into ... spec.tls of type []v1.IngressTLS` | `tls:` written as object | It's a **list**: `tls:` → `- hosts: [...]` + `secretName:` |
+| `curl: (35) ... wrong version number` | HTTPS sent to the **HTTP** NodePort | Use the 443:xxxxx port |
+| `(60) self-signed certificate` | Expected for own CA | `-k` or `--cacert secure-ingress.crt` |
+| HTTPS by IP → 404 + fake cert | Host rule only matches `secure-ingress.com` | `--resolve secure-ingress.com:<port>:<ip>` |
+| Fake cert even with correct host | Ingress `secretName: testsecret-tls` (copied from docs) → `local SSL certificate default/testsecret-tls was not found. Using default certificate` | Set `secretName: secure-ingress` |
+| Log warning `certificate relies on legacy Common Name field, use SANs instead` | Cert has only CN | Still accepted (fallback, deprecated). Always add SAN: `-addext "subjectAltName=DNS:secure-ingress.com"` |
+| openssl: `Unknown option ... subj/CN`, `-key=file` | Missing space / `=` | `-subj "/CN=..."`, `-key file` |
+| A file named `-subject` appeared | `-out -subject` wrote a file | `rm ./-subject` |
+
+**Debug the fake cert in one line:** `k -n ingress-nginx logs deploy/ingress-nginx-controller | grep -i certificate | tail`
+
+Self-signed cert (no CSR needed):
+```bash
+openssl genrsa -out secure-ingress.key 2048
+openssl req -x509 -new -noenc -key secure-ingress.key -subj "/CN=secure-ingress.com" -addext "subjectAltName=DNS:secure-ingress.com" -days 365 -out secure-ingress.crt
+k create secret tls secure-ingress --cert=secure-ingress.crt --key=secure-ingress.key
+```
+Result: `subject: CN=secure-ingress.com` ✅ · `/service2` → It works! ✅
+
+**Two kinds of 404:** controller default backend = no rule matched (host/path) · backend app 404 = rule matched, app lacks the path (→ rewrite-target).
 
 ### 5.4 Node Metadata Protection
 
@@ -4573,6 +4599,9 @@ Quick lookup: **error message → section**. Every entry comes from my own lab.
 | `kubelet version`: `unknown command` | Use `kubelet --version` | 6.5 |
 | NetworkPolicy looks right but curl times out | Target pod not running / Service has no endpoints | 5.1 |
 | `curl: (6) Could not resolve host: <svc>` across namespaces | Use `<svc>.<namespace>` | 5.1 |
+| `curl: (35) ... wrong version number` | HTTPS to an HTTP port | 5.3 |
+| `local SSL certificate default/<x> was not found. Using default certificate` | Ingress `secretName` wrong | 5.3 |
+| `certificate relies on legacy Common Name field, use SANs instead` | Cert without SAN | 5.3 |
 | `bash: /dev/fd/63: No such file or directory` | `sudo -i bash <(curl …)`; run `sudo -i` first | 2.4 |
 | `FATA: Inconsistent bridge state detected. Please do 'weave reset'` | Weave leftovers after `kubeadm reset` (OVS `datapath`) | 2.4 |
 | `kubectl create role`: `unknown flag: --name` | Name is positional | 6.2 |
