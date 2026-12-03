@@ -1676,6 +1676,12 @@ Try it: `k label node cks-worker node-restriction.kubernetes.io/secure=true && k
 | `sha512sum file` to verify | That only prints. Verify: `echo "$(cat kubectl.sha512)  kubectl" \| sha512sum --check` (**two spaces**) |
 | `pstree -p` for PID | Fine; faster: `pgrep kube-apiserver` · `ls -l /proc/<PID>/exe` shows the binary |
 | "use a url and curl" for old version | `https://dl.k8s.io/release/v1.37.1/bin/linux/amd64/<binary>` (+ `.sha512`) — docs: "Install kubectl on Linux" |
+| kube-bench "Assuming default version 1.18" → "check k get nodes / kubelet" | Problem is **inside the kube-bench container**: no kubeconfig → can't detect version → uses **old CIS benchmark** (checks/numbers differ). Fix: `-v /root/.kube:/root/.kube:ro` or run as the **Job** |
+| 1.1.12 etcd still works "because communication is over root" | The **etcd process runs as root** → root ignores file ownership; chown only satisfies CIS |
+| Profiling flag (forgot) | `--profiling=false` in `/etc/kubernetes/manifests/kube-apiserver.yaml` (1.2.18), `kube-controller-manager.yaml` (1.3.2), `kube-scheduler.yaml` (1.4.1) — disables `/debug/pprof` |
+| 1.2.6 skipped "would break, not needed" | Why: kubelet **serving cert is self-signed** (not cluster CA) → apiserver can't verify kubelet → `logs/exec/port-forward` break. Proper fix: kubelet `serverTLSBootstrap: true` + approve kubelet CSRs |
+
+**Weak spots to drill:** exact syntax (label keys, FQDN order, `/32`, sha512 `--check`) and the *why* behind CIS fixes.
 
 ### 6.x Topic 1 review — lessons from my self-test (Nov 30)
 | Mistake / gap | Correct |
