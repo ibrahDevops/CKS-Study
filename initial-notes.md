@@ -1177,6 +1177,20 @@ find /proc/9559/root/ -name kube-apiserver 2>/dev/null   # → /proc/9559/root/u
 # 8. compare
 sha512sum kube-apiserver /proc/9559/root/usr/local/bin/kube-apiserver   # identical ✅
 ```
+**sha512sum: "show" vs "check" (explained)**
+- `kubectl` = the downloaded program · `kubectl.sha512` = the **official** fingerprint only (no filename inside).
+- `sha512sum kubectl` → only **calculates and prints** the hash (`<hash>  kubectl`). It doesn't know the expected value → **you** compare by eye with `cat kubectl.sha512`.
+- `sha512sum --check` → reads lines `<expected-hash>  <filename>` (**two spaces**), calculates the real hash and says **OK / FAILED**. Since the `.sha512` file has no filename, build the line yourself:
+```bash
+echo "$(cat kubectl.sha512)  kubectl" | sha512sum --check     # kubectl: OK
+```
+Inside-out: `cat` prints the hash → `"$(...)  kubectl"` adds 2 spaces + filename → `echo |` pipes it → `--check` compares.
+
+| Command | Does |
+|---|---|
+| `sha512sum kubectl; cat kubectl.sha512` | Show both, compare by eye |
+| `echo "$(cat kubectl.sha512)  kubectl" \| sha512sum --check` | Compares for you → OK / FAILED (safer than reading 128 chars) |
+
 **/proc/<PID>/ cheat sheet**
 | Path | Shows |
 |---|---|
@@ -1644,6 +1658,24 @@ Try it: `k label node cks-worker node-restriction.kubernetes.io/secure=true && k
 - Certificates
 
 ---
+
+### 5.x Topic 2 review — lessons from my self-test (Dec 3)
+| My answer / gap | Correct |
+|---|---|
+| "egress to frontend from backend" | **Egress on the walker** (frontend) `to:` backend · **ingress on the destination** (backend) `from:` frontend |
+| `Could not resolve host` under default-deny → "egress/ingress netpol missing" | It's **DNS**: allow egress port **53 UDP+TCP**. `Could not resolve host` = DNS blocked · `timed out` = traffic blocked |
+| "use the kubernetes default label for ns" | Exact: `kubernetes.io/metadata.name: <ns>` (check `k get ns --show-labels`) |
+| `cassandra.cassandra.cluster.local.svc` | `<svc>.<ns>.svc.cluster.local` → `cassandra.cassandra.svc.cluster.local` |
+| Fake cert = "curl still picks up fake cert" | Means: controller **couldn't use your Secret** for that host → falls back to its default cert. Causes: wrong `secretName`, Secret in **another namespace**, **host mismatch** (called by IP / typo), bad cert |
+| "check controller logs" | Exact: `k -n ingress-nginx logs deploy/ingress-nginx-controller \| grep -i certificate \| tail` |
+| `--resolve` port mismatch "will fail" | curl **ignores** `--resolve` → real DNS → `curl: (6) Could not resolve host` |
+| Metadata risk | Mainly **IAM role credentials** (`/latest/meta-data/iam/security-credentials/`) |
+| AWS setting? (forgot) | **IMDSv2 hop limit** (`HttpPutResponseHopLimit`): 1 = pods blocked, ≥2 = pods can get token. `aws ec2 modify-instance-metadata-options --instance-id <id> --http-tokens required --http-put-response-hop-limit 1` |
+| `except: - 169.254.169.254` | Must be CIDR: `169.254.169.254/32` |
+| "labelled pod gets through because we allow it" | Policies are **additive**. NetworkPolicy only **opens** doors; once any policy selects a pod, everything not opened by some policy is blocked automatically. The "deny" policy is really "allow all **except** metadata"; the allow policy opens the metadata door → union = everything |
+| `sha512sum file` to verify | That only prints. Verify: `echo "$(cat kubectl.sha512)  kubectl" \| sha512sum --check` (**two spaces**) |
+| `pstree -p` for PID | Fine; faster: `pgrep kube-apiserver` · `ls -l /proc/<PID>/exe` shows the binary |
+| "use a url and curl" for old version | `https://dl.k8s.io/release/v1.37.1/bin/linux/amd64/<binary>` (+ `.sha512`) — docs: "Install kubectl on Linux" |
 
 ### 6.x Topic 1 review — lessons from my self-test (Nov 30)
 | Mistake / gap | Correct |
