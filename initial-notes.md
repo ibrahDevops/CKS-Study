@@ -53,7 +53,7 @@
 |---|---|---|---|
 | 1 | Cluster Hardening (`previous/` cluster) | RBAC 1–3 ✅ (Nov 28) · ServiceAccounts 1–3 ✅ · API restrictions (anon, manual curl, NodeRestriction) ✅ · kubeadm upgrade (patch 1.37.1→1.37.3) ✅ (Nov 30) | ✅ done |
 | 2 | Cluster Setup (`latest/` cluster) | NetworkPolicy 1–3 · Secure Ingress 1–2 · node metadata 1–2 · verify binaries 1–2 · kube-bench (1.1.12 + profiling ×3) — all ✅ Dec 1 | ✅ done |
-| 3 | Supply Chain Security (`latest/` cluster) ⏭ next | footprint · kubesec/conftest/KubeLinter · Trivy · SBOM · cosign · OPA allow-list · ImagePolicyWebhook | ⏳ |
+| 3 | Supply Chain Security (`latest/` cluster) 🔄 | footprint ✅ · kubesec ✅ (Dec 4) · conftest/KubeLinter · Trivy · SBOM · cosign · OPA allow-list · ImagePolicyWebhook | ⏳ |
 | 4 | System Hardening | attack surface · AppArmor · seccomp | ⏳ |
 | 5 | Monitoring, Logging & Runtime | /proc + strace · immutability · Falco · audit logs | ⏳ |
 | 6 | Minimize Microservice Vulnerabilities | securityContext · PSS · Secrets · etcd encryption · multi-tenancy · OPA · gVisor · Cilium | ⏳ |
@@ -3495,6 +3495,38 @@ CMD ["/home/appuser/app"]
 ```
 Same lesson (multi-stage → small image, non-root user) with supported base images. Check with `docker images | grep app`.
 
+#### My lab (Dec 4) — tasks 1–2
+- Single-stage Ubuntu+Go: **1.02 GB** → multi-stage (`FROM alpine` + `COPY --from=build /app .`): **17 MB**. Only the **last** stage ends up in the image; name stages with `AS build`.
+- Hardened final stage (worked):
+```dockerfile
+FROM ubuntu:24.04 AS build
+ARG DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y golang-go
+COPY app.go .
+RUN CGO_ENABLED=0 go build app.go
+
+FROM alpine:3.25
+RUN chmod a-w /etc
+RUN addgroup -S appgroup && adduser -S appuser -G appgroup -h /home/appuser
+RUN rm -rf /bin/*
+COPY --from=build /app /home/appuser
+USER appuser
+CMD ["/home/appuser/app"]
+```
+Proof: `docker exec -it app5 sh` → `exec: "sh": executable file not found in $PATH` ✅ · `docker logs app5` → `user: appuser id: 100` ✅
+- `chmod a-w /etc` before `adduser` still works: build steps run as **root** (ignores missing write bit).
+- **Why `a-w`, not `444`:** `444` removes **x** too → on a directory, `x` = permission to enter → appuser can't read `/etc/passwd`. `a-w` → `555` keeps read+enter, removes write.
+- chmod mode grammar: `[ugoa]` who · `[-+=]` action · `[rwxXst]` perms — or octal `[0-7]+`. Error "Each MODE is of the form …" = mode typo/order.
+- **Exam reality:** usually "fix these lines in the Dockerfile" (pin tag, `USER root` → non-root), not a full build. Change only what's asked.
+
+| Rule | Protects against |
+|---|---|
+| Multi-stage | Compilers/build tools in prod, big CVE surface |
+| Pinned tags | Silent image changes |
+| Non-root USER | Exploit = root in container |
+| Read-only /etc | Tampering configs/users |
+| No shell | Interactive foothold via exec |
+
 ### 9.2 Static Analysis of User Workloads
 
 #### Concept
@@ -3556,6 +3588,26 @@ Output (JSON):
 - **Score:** positive points for good settings (readOnlyRootFilesystem, runAsNonRoot …), **negative / critical** for dangerous ones (`privileged`, `SYS_ADMIN`, `hostNetwork`) → `"valid": false`.
 - Exam pattern: run kubesec, fix the YAML until the critical findings are gone / score improves.
 - Without docker (containerd nodes): use the binary: `kubesec scan pod.yaml`.
+
+#### My lab (Dec 4) — task 3 (kubesec)
+| Run | Result | Why |
+|---|---|---|
+| Plain nginx pod | `Passed with a score of 0` | No security settings |
+| `readOnlyRootFilesystem` + `runAsNonRoot` at **pod** level | still 0 | kubesec selectors are `containers[] .securityContext …` → only **container** level counts. Also `readOnlyRootFilesystem` **doesn't exist** at pod level (k apply → strict decoding error) |
+| Same fields at **container** level | **2** ✅ | |
+| `privileged: true` directly under the container | still 2 | Wrong place / unknown field → must be under `securityContext` |
+| `securityContext.privileged: true` | **`Failed with a score of -28`**, `critical: privileged == true` | Critical findings outweigh everything |
+
+> `"valid": true` only means "parsable k8s YAML" — the verdict is **message/score**. `critical` = must remove · `advise` = add for a better score.
+> kubesec's seccomp/AppArmor advice points to **old annotations** — use `securityContext.seccompProfile` / `appArmorProfile` fields.
+> `runAsNonRoot: true` + stock `nginx` → won't start at runtime (kubesec only reads YAML) → `nginxinc/nginx-unprivileged`.
+
+**Pod vs container securityContext**
+| Field | Pod | Container |
+|---|---|---|
+| runAsUser/Group, runAsNonRoot, seccompProfile | ✅ | ✅ (container wins) |
+| fsGroup | ✅ | ❌ |
+| readOnlyRootFilesystem, privileged, allowPrivilegeEscalation, capabilities | ❌ | ✅ |
 
 #### Conftest — OPA
 - OPA = Open Policy Agent.
