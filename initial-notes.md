@@ -53,7 +53,7 @@
 |---|---|---|---|
 | 1 | Cluster Hardening (`previous/` cluster) | RBAC 1–3 ✅ (Nov 28) · ServiceAccounts 1–3 ✅ · API restrictions (anon, manual curl, NodeRestriction) ✅ · kubeadm upgrade (patch 1.37.1→1.37.3) ✅ (Nov 30) | ✅ done |
 | 2 | Cluster Setup (`latest/` cluster) | NetworkPolicy 1–3 · Secure Ingress 1–2 · node metadata 1–2 · verify binaries 1–2 · kube-bench (1.1.12 + profiling ×3) — all ✅ Dec 1 | ✅ done |
-| 3 | Supply Chain Security (`latest/` cluster) 🔄 | footprint ✅ · kubesec ✅ (Dec 4) · conftest/KubeLinter · Trivy · SBOM · cosign · OPA allow-list · ImagePolicyWebhook | ⏳ |
+| 3 | Supply Chain Security (`latest/` cluster) 🔄 | footprint ✅ · kubesec ✅ · KubeLinter ✅ · conftest k8s ✅ (Dec 5) · conftest Dockerfile · Trivy · SBOM · cosign · OPA allow-list · ImagePolicyWebhook | ⏳ |
 | 4 | System Hardening | attack surface · AppArmor · seccomp | ⏳ |
 | 5 | Monitoring, Logging & Runtime | /proc + strace · immutability · Falco · audit logs | ⏳ |
 | 6 | Minimize Microservice Vulnerabilities | securityContext · PSS · Secrets · etcd encryption · multi-tenancy · OPA · gVisor · Cilium | ⏳ |
@@ -3650,6 +3650,35 @@ docker run --rm -v $(pwd):/project instrumenta/conftest test deploy.yaml
 ```
 Fix: add `spec.template.spec.securityContext.runAsNonRoot: true` → re-run → 2 passed.
 
+#### My lab (Dec 5) — task 5 (conftest, Deployment)
+- Rego **v1** (current conftest) rejects the course syntax: `rego_parse_error: 'if' keyword is required before rule body` / `'contains' keyword is required for partial set rules` → fix: `sed -i 's/^deny\[msg\] {/deny contains msg if {/' policy/deployment.rego`
+- `FAIL - deploy.yaml - main - Containers must not run as root` → `2 tests, 2 passed` after fix ✅
+- `runAsNonRoot` only in the **container** didn't pass: the rule checks `input.spec.template.spec.securityContext.runAsNonRoot` = **pod level**. Each tool checks exactly the path in its rule (kubesec = `containers[]`, this policy = pod) → read the policy first. Container path would be `input.spec.template.spec.containers[_].securityContext.runAsNonRoot`.
+- conftest passed a Deployment whose selector (`app: deploy`) didn't match pod labels (`run: deploy`) → **static checks ≠ valid YAML**. Validate against the API: `k apply --dry-run=server -f deploy.yaml` → `selector does not match template labels`.
+- conftest is **not** in k8s docs (conftest.dev); check the LF "Resources allowed during exam" list. Exam usually provides tool + policy.
+
+#### Labels & selectors in a Deployment (explained)
+```yaml
+metadata:
+  labels: {app: deploy}        # ① label ON the Deployment (find deployments: k get deploy -l) — optional
+spec:
+  selector:
+    matchLabels: {app: deploy} # ② search: "which pods are mine?"
+  template:
+    metadata:
+      labels: {app: deploy}    # ③ name tag stamped ON every pod
+```
+School analogy: ③ = pupil's name tag "Class A" · ② = teacher's rule "my pupils wear Class A" · ① = tag on the teacher.
+**Rule:** every label in ② must be in ③. Services, NetworkPolicy `podSelector` etc. match ③ (pod labels), never ①.
+
+#### Listing image tags of a remote image
+```bash
+curl -s "https://hub.docker.com/v2/repositories/library/nginx/tags?page_size=100" | jq -r '.results[].name'   # official = library/<img>
+skopeo list-tags docker://docker.io/library/nginx      # any registry
+crane ls nginx
+```
+> Exam: likely no internet/Hub → use the tag in the task, or what's already present: `crictl images`, `k get pod -A -o jsonpath='{..image}'`, digest via `.status.containerStatuses[*].imageID`.
+
 #### Hands-on 3: OPA conftest Dockerfile (his terminal)
 Course files: `.../conftest/docker/` (`Dockerfile`, `policy/base.rego`, `policy/commands.rego`, `run.sh`)
 ```bash
@@ -4065,6 +4094,18 @@ kube-linter lint pod.yaml
 kube-linter checks list | less
 ```
 Fix the findings (readOnlyRootFilesystem, runAsNonRoot, resources, image tag) → re-run until `No lint errors found!`.
+
+#### My lab (Dec 5) — task 4 (KubeLinter 0.8.3)
+```
+kube-linter lint pod.yaml
+# latest-tag: "nginx" blocked by BlockList [".*:(latest)$" "^[^:]*$" ...]
+# unset-cpu-requirements: cpu request 0
+# unset-memory-requirements: memory limit 0
+# Error: found 3 lint errors
+```
+Fix: tag the image (`nginx:stable-alpine3.24-perl`) + `resources.requests` (cpu 50m, memory 34Mi) + `limits` (cpu 100m, memory 68Mi) → `No lint errors found!` ✅
+> Only 3 findings because `readOnlyRootFilesystem`/`runAsNonRoot` were already set from the kubesec task.
+> Tags like `stable`/`stable-alpine...` still move; strongest pin = version tag (`nginx:1.27.3-alpine`) or digest (`@sha256:`).
 
 | Tool | Checks | Language |
 |---|---|---|
