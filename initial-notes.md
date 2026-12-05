@@ -53,7 +53,7 @@
 |---|---|---|---|
 | 1 | Cluster Hardening (`previous/` cluster) | RBAC 1–3 ✅ (Nov 28) · ServiceAccounts 1–3 ✅ · API restrictions (anon, manual curl, NodeRestriction) ✅ · kubeadm upgrade (patch 1.37.1→1.37.3) ✅ (Nov 30) | ✅ done |
 | 2 | Cluster Setup (`latest/` cluster) | NetworkPolicy 1–3 · Secure Ingress 1–2 · node metadata 1–2 · verify binaries 1–2 · kube-bench (1.1.12 + profiling ×3) — all ✅ Dec 1 | ✅ done |
-| 3 | Supply Chain Security (`latest/` cluster) 🔄 | footprint ✅ · kubesec ✅ · KubeLinter ✅ · conftest k8s ✅ (Dec 5) · conftest Dockerfile · Trivy · SBOM · cosign · OPA allow-list · ImagePolicyWebhook | ⏳ |
+| 3 | Supply Chain Security (`latest/` cluster) 🔄 | footprint ✅ · kubesec ✅ · KubeLinter ✅ · conftest k8s + Dockerfile ✅ (Dec 5) · Trivy · SBOM · cosign · OPA allow-list · ImagePolicyWebhook | ⏳ |
 | 4 | System Hardening | attack surface · AppArmor · seccomp | ⏳ |
 | 5 | Monitoring, Logging & Runtime | /proc + strace · immutability · Falco · audit logs | ⏳ |
 | 6 | Minimize Microservice Vulnerabilities | securityContext · PSS · Secrets · etcd encryption · multi-tenancy · OPA · gVisor · Cilium | ⏳ |
@@ -3702,6 +3702,22 @@ deny[msg] {
 }
 ```
 > ⚠️ `instrumenta/conftest` is the old image name; current: `openpolicyagent/conftest`. Binary: `conftest test <file> -p policy/`.
+
+#### My lab (Dec 5) — task 6 (conftest, Dockerfile)
+`policy/base.rego` (Rego v1):
+```rego
+package main
+denylist := ["ubuntu"]
+deny contains msg if {
+  input[i].Cmd == "from"
+  val := input[i].Value
+  contains(val[_], denylist[_])
+  msg := sprintf("unallowed image found %s", [val])
+}
+```
+- conftest parses each Dockerfile line into `Cmd` (lowercase instruction) + `Value` (args list): `FROM ubuntu:24.04 AS build` → `["ubuntu:24.04", "AS", "build"]`.
+- `FAIL - Dockerfile - main - unallowed image found ["ubuntu:24.04", "AS", "build"]` → replaced build stage with `FROM golang:1.23-alpine AS build` (Go included, no apt-get) → `1 test, 1 passed` ✅
+- If `go build` needs it: `RUN CGO_ENABLED=0 go build -o /app app.go`.
 
 #### Section summary
 - Static analysis
