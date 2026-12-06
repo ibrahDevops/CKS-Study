@@ -53,7 +53,7 @@
 |---|---|---|---|
 | 1 | Cluster Hardening (`previous/` cluster) | RBAC 1–3 ✅ (Nov 28) · ServiceAccounts 1–3 ✅ · API restrictions (anon, manual curl, NodeRestriction) ✅ · kubeadm upgrade (patch 1.37.1→1.37.3) ✅ (Nov 30) | ✅ done |
 | 2 | Cluster Setup (`latest/` cluster) | NetworkPolicy 1–3 · Secure Ingress 1–2 · node metadata 1–2 · verify binaries 1–2 · kube-bench (1.1.12 + profiling ×3) — all ✅ Dec 1 | ✅ done |
-| 3 | Supply Chain Security (`latest/` cluster) 🔄 | footprint ✅ · kubesec ✅ · KubeLinter ✅ · conftest k8s + Dockerfile ✅ (Dec 5) · Trivy ✅ · SBOM ✅ (Dec 6) · cosign · OPA allow-list · ImagePolicyWebhook | ⏳ |
+| 3 | Supply Chain Security (`latest/` cluster) 🔄 | footprint ✅ · kubesec ✅ · KubeLinter ✅ · conftest k8s + Dockerfile ✅ (Dec 5) · Trivy ✅ · SBOM ✅ · registries/digest ✅ · cosign ✅ (Dec 6) · OPA allow-list · ImagePolicyWebhook | ⏳ |
 | 4 | System Hardening | attack surface · AppArmor · seccomp | ⏳ |
 | 5 | Monitoring, Logging & Runtime | /proc + strace · immutability · Falco · audit logs | ⏳ |
 | 6 | Minimize Microservice Vulnerabilities | securityContext · PSS · Secrets · etcd encryption · multi-tenancy · OPA · gVisor · Cilium | ⏳ |
@@ -104,7 +104,7 @@
    - [9.3 Image Vulnerability Scanning (Trivy)](#93-scan-images-for-known-vulnerabilities)
    - [9.4 Secure Supply Chain](#94-secure-supply-chain)
    - [9.5 SBOM](#95-sbom--software-bill-of-materials)
-   - [9.6 cosign & KubeLinter](#96-sign--verify-images-cosign--kubelinter)
+   - [9.6 cosign & KubeLinter](#96-sign--verify-images-cosign--kubelinter) — incl. **cosign complete guide**
 10. [Domain 6 — Monitoring, Logging & Runtime Security](#10-domain-6--monitoring-logging--runtime-security)
    - [10.1 Behavioral Analytics (strace, /proc, Falco)](#101-behavioral-analytics-at-host-and-container-level)
    - [10.2 Immutability of Containers](#102-immutability-of-containers-at-runtime)
@@ -3897,6 +3897,31 @@ vim /etc/kubernetes/manifests/kube-apiserver.yaml
 ```
 > On containerd the `imageID` has no `docker-pullable://` prefix. Copy only `registry/name@sha256:...`.
 
+#### My lab (Dec 6) — tasks 11–12
+**List registries in use (one-liner):**
+```bash
+k get pods -A -o jsonpath='{.items[*].status.containerStatuses[*].image}' | tr ' ' '\n' | cut -d/ -f1 | sort -u
+# docker.io · registry.k8s.io
+```
+- `-oyaml | grep image:` shows every image **twice**: `spec` (as written, e.g. `nginx:1.19`) and `status` (resolved, e.g. `docker.io/library/nginx:1.19`).
+- **No registry in the name = `docker.io`**; official images get `library/` added.
+- Know the registries in use **before** an allow-list, or you'll block system pods.
+
+**Pin kube-apiserver by digest:**
+```bash
+cp /etc/kubernetes/manifests/kube-apiserver.yaml ~/
+k -n kube-system get pod kube-apiserver-cks-master -o jsonpath='{.status.containerStatuses[0].imageID}{"\n"}'   # take digest BEFORE editing
+vi /etc/kubernetes/manifests/kube-apiserver.yaml   # image: registry.k8s.io/kube-apiserver@sha256:e190f9...
+k -n kube-system get pod kube-apiserver-cks-master -o yaml | grep -E "image:|imageID"   # spec digest == running imageID ✅
+```
+> status `image:` may still show `:v1.37.1` (runtime's name for it) — `imageID` is what counts.
+> `vi file | grep` → "Output is not to a terminal" — use `grep image: file`.
+
+| | Tag | Digest |
+|---|---|---|
+| Can change | Yes (re-push) | No (content hash) |
+| Protects against | — | Swapped/tampered image |
+
 #### Hands-on 2: Whitelist registries with OPA
 **Task:** only images from `docker.io` and `k8s.gcr.io` can be used.
 Course files: `course-content/supply-chain-security/secure-the-supply-chain/whitelist-registries/opa/`
@@ -4139,6 +4164,140 @@ cosign verify --key cosign.pub ttl.sh/ibra-nginx-unsigned:1h   # Error: no match
 ```
 > Use `docker inspect ... RepoDigests` and pick the ttl.sh entry (index may be 0 or 1).
 > Attach an SBOM as attestation: `cosign attest --yes --key cosign.key --type cyclonedx --predicate nginx.cdx.json $DIGEST`; verify with `cosign verify-attestation --key cosign.pub --type cyclonedx $DIGEST`.
+
+#### cosign — complete guide (not in the video; written from my lab + sigstore docs)
+
+##### 1. What problem does it solve?
+| Question | Answered by |
+|---|---|
+| Is this exactly the image I tested? | **Digest** (`@sha256:…`) — content hash |
+| **Who** built/published this image? Was it approved? | **Signature** (cosign) |
+| Does the cluster **refuse** images that aren't signed? | **Admission control** (Kyverno, sigstore policy-controller, ImagePolicyWebhook backend) |
+A digest alone doesn't stop an attacker from pushing their own image and getting you to use its digest. A signature proves it came from the holder of **your** private key.
+
+##### 2. Concepts
+- **Key pair:** `cosign.key` = private, encrypted with a password → **signs** (keep secret, e.g. CI secret). `cosign.pub` = public → **verifies** (share freely, give to the cluster).
+- **Signature storage:** cosign stores the signature **in the same registry, next to the image** (no extra server). Classic format: a tag `sha256-<digest>.sig`; newer cosign versions may attach it via OCI referrers. List what's attached: `cosign tree <image@digest>`.
+- **Transparency log (Rekor):** by default the signature is also recorded in sigstore's public, append-only log (that's the legal notice it prints). `--tlog-upload=false` skips it for private/air-gapped use.
+- **Key-based vs keyless:** key-based = your own key pair (what I did, exam-relevant). Keyless = no key file; you log in with OIDC (GitHub/Google) and get a short-lived certificate; verify with `--certificate-identity` + `--certificate-oidc-issuer`.
+- **Always sign the digest, never a tag** — a tag can be moved to another image after signing.
+
+##### 3. Full workflow
+```bash
+# install
+curl -LO https://github.com/sigstore/cosign/releases/latest/download/cosign-linux-amd64 && install -m 755 cosign-linux-amd64 /usr/local/bin/cosign && cosign version
+
+# key pair (password can come from env instead of the prompt)
+COSIGN_PASSWORD="<pw>" cosign generate-key-pair          # → cosign.key + cosign.pub
+
+# push image (ttl.sh = free anonymous registry, :1h = auto-delete after 1 hour)
+docker pull nginx:1.27-alpine && docker tag nginx:1.27-alpine ttl.sh/ibra-nginx:1h && docker push ttl.sh/ibra-nginx:1h
+#   → last line: "1h: digest: sha256:62223d… size: 2495"   ← THIS is the digest to sign
+
+# sign by digest
+DIGEST=ttl.sh/ibra-nginx@sha256:62223d...
+COSIGN_PASSWORD="<pw>" cosign sign --yes --key cosign.key $DIGEST     # --yes = accept tlog notice non-interactively
+
+# verify
+cosign verify --key cosign.pub $DIGEST | jq
+```
+Successful verify prints:
+```
+- The cosign claims were validated
+- Existence of the claims in the transparency log was verified offline
+- The signatures were verified against the specified public key
+[{"critical":{"identity":{"docker-reference":"ttl.sh/ibra-nginx@sha256:62223d…"},"image":{"docker-manifest-digest":"sha256:62223d…"},"type":"https://sigstore.dev/cosign/sign/v1"},"optional":{}}]
+```
+→ the signature is bound to the **exact digest**.
+
+##### 4. Failure messages
+| Message | Meaning |
+|---|---|
+| `Error: no signatures found` | Image was never signed |
+| `Error: no matching signatures` | Signed, but with a **different key** (or tampered) |
+| `HEAD …/manifests/sha256:…: 404 Not Found` | Registry doesn't have that digest (wrong digest, or ttl.sh image expired) |
+| Wrong password | `decrypt: encrypted: decryption failed` |
+
+##### 5. Extras
+```bash
+# add metadata to a signature and require it on verify
+COSIGN_PASSWORD="<pw>" cosign sign --yes --key cosign.key -a env=prod -a team=platform $DIGEST
+cosign verify --key cosign.pub -a env=prod $DIGEST
+
+# see what's attached to an image (signatures, attestations, SBOMs)
+cosign tree $DIGEST
+
+# attach an SBOM as a signed attestation (links 9.5 SBOM + signing)
+COSIGN_PASSWORD="<pw>" cosign attest --yes --key cosign.key --type cyclonedx --predicate nginx.cdx.json $DIGEST
+cosign verify-attestation --key cosign.pub --type cyclonedx $DIGEST | jq -r '.payload' | base64 -d | jq '.predicateType'
+
+# private use: don't publish to the public transparency log
+COSIGN_PASSWORD="<pw>" cosign sign --yes --tlog-upload=false --key cosign.key $DIGEST
+```
+
+##### 6. The digest trap (my lab)
+`docker inspect` → RepoDigests showed `65645c…` for both `nginx@` and `ttl.sh/ibra-nginx@` = Docker Hub's **multi-architecture index** (one entry per CPU type). `docker push` uploads only the local single-platform image → registry stores a **different** digest:
+```
+i Info → Not all multiplatform-content is present and only the available single-platform image was pushed
+         sha256:65645c… -> sha256:62223d…
+```
+Signing `65645c…` → 404. **Rule: use the digest from the `docker push` output** (or `crane digest <image>` / `docker buildx imagetools inspect <image>`), not a local `docker inspect`.
+
+##### 7. Enforcing in the cluster (concept — not lab-tested)
+Kyverno `ClusterPolicy` that only admits pods whose images (matching a pattern) are signed by my key:
+```yaml
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: verify-signed-images
+spec:
+  webhookTimeoutSeconds: 30
+  rules:
+  - name: require-cosign-signature
+    match:
+      any:
+      - resources:
+          kinds: [Pod]
+    verifyImages:
+    - imageReferences:
+      - "ttl.sh/ibra-*"
+      failureAction: Enforce        # older Kyverno: spec.validationFailureAction: Enforce
+      attestors:
+      - entries:
+        - keys:
+            publicKeys: |-
+              -----BEGIN PUBLIC KEY-----
+              <contents of cosign.pub>
+              -----END PUBLIC KEY-----
+```
+Unsigned image → pod rejected by the admission webhook. Alternatives: sigstore **policy-controller** (`ClusterImagePolicy`), or an ImagePolicyWebhook backend (9.4).
+
+##### 8. Exam relevance
+- Curriculum item: "Secure your supply chain: … **sign and validate artifacts**". Expect at most: run `cosign verify` with a given public key and act on the result (e.g. delete/scale workloads using an image that fails), or answer which images are signed.
+- Know: `cosign verify --key <pub> <image@digest>` and how to read OK vs `no signatures found` / `no matching signatures`.
+- Allowed-docs list for the exam may not include sigstore docs — know the verify command by heart.
+
+#### My lab (Dec 6) — task 13 (cosign)
+- **Digest trap:** `docker inspect` RepoDigests showed `65645c…` for both `nginx@` and `ttl.sh/ibra-nginx@` = Docker Hub's **multi-arch index**. `docker push` uploads only the local single-platform image → **different digest**: `Not all multiplatform-content is present … sha256:65645c… -> sha256:62223d…`. Signing `65645c…` → `HEAD …/manifests/sha256:65645c…: 404 Not Found`.
+- **Rule:** use the digest from the **push output** (`1h: digest: sha256:…`) — what the registry actually stored.
+```bash
+DIGEST=ttl.sh/ibra-nginx@sha256:62223d644fa2...   # from `docker push` output
+COSIGN_PASSWORD="<pw>" cosign sign --yes --key cosign.key $DIGEST
+cosign verify --key cosign.pub $DIGEST | jq
+# - The cosign claims were validated
+# - Existence of the claims in the transparency log was verified offline
+# - The signatures were verified against the specified public key
+cosign verify --key cosign.pub ttl.sh/ibra-httpd:1h   # Error: no signatures found ✅
+```
+- `no signatures found` = unsigned · `no matching signatures` = signed by a different key. Both = fail.
+- ttl.sh `:1h` images expire → later 404 on everything.
+- Shell: `echo DIGEST` prints the word; `echo $DIGEST` prints the value; `$DIGEST` alone tries to run it.
+
+| Tool | Proves |
+|---|---|
+| Digest | Content unchanged |
+| Signature | Who published it |
+| Admission (Kyverno/policy-controller) | Cluster refuses unsigned images |
 
 **Enforcing in-cluster** (concept): an admission controller verifies signatures before pods start — **Kyverno** `verifyImages`, **sigstore policy-controller**, or ImagePolicyWebhook backend (9.4). Combined with the registry allow-list (OPA, 9.4) and digests.
 
@@ -4877,6 +5036,8 @@ Quick lookup: **error message → section**. Every entry comes from my own lab.
 | `local SSL certificate default/<x> was not found. Using default certificate` | Ingress `secretName` wrong | 5.3 |
 | `certificate relies on legacy Common Name field, use SANs instead` | Cert without SAN | 5.3 |
 | kube-bench: `Kubernetes version was not auto-detected ... Assuming default version 1.18` | No kubeconfig in container; add `-v /root/.kube:/root/.kube:ro` | 5.5 |
+| cosign `HEAD .../manifests/sha256:...: 404 Not Found` | Signed a digest the registry doesn't have (multi-arch index digest) — use digest from `docker push` output | 9.6 |
+| cosign `no signatures found` / `no matching signatures` | Unsigned / signed with another key | 9.6 |
 | `bash: /dev/fd/63: No such file or directory` | `sudo -i bash <(curl …)`; run `sudo -i` first | 2.4 |
 | `FATA: Inconsistent bridge state detected. Please do 'weave reset'` | Weave leftovers after `kubeadm reset` (OVS `datapath`) | 2.4 |
 | `kubectl create role`: `unknown flag: --name` | Name is positional | 6.2 |
