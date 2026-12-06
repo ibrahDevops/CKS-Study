@@ -53,7 +53,7 @@
 |---|---|---|---|
 | 1 | Cluster Hardening (`previous/` cluster) | RBAC 1–3 ✅ (Nov 28) · ServiceAccounts 1–3 ✅ · API restrictions (anon, manual curl, NodeRestriction) ✅ · kubeadm upgrade (patch 1.37.1→1.37.3) ✅ (Nov 30) | ✅ done |
 | 2 | Cluster Setup (`latest/` cluster) | NetworkPolicy 1–3 · Secure Ingress 1–2 · node metadata 1–2 · verify binaries 1–2 · kube-bench (1.1.12 + profiling ×3) — all ✅ Dec 1 | ✅ done |
-| 3 | Supply Chain Security (`latest/` cluster) 🔄 | footprint ✅ · kubesec ✅ · KubeLinter ✅ · conftest k8s + Dockerfile ✅ (Dec 5) · Trivy · SBOM · cosign · OPA allow-list · ImagePolicyWebhook | ⏳ |
+| 3 | Supply Chain Security (`latest/` cluster) 🔄 | footprint ✅ · kubesec ✅ · KubeLinter ✅ · conftest k8s + Dockerfile ✅ (Dec 5) · Trivy ✅ · SBOM ✅ (Dec 6) · cosign · OPA allow-list · ImagePolicyWebhook | ⏳ |
 | 4 | System Hardening | attack surface · AppArmor · seccomp | ⏳ |
 | 5 | Monitoring, Logging & Runtime | /proc + strace · immutability · Falco · audit logs | ⏳ |
 | 6 | Minimize Microservice Vulnerabilities | securityContext · PSS · Secrets · etcd encryption · multi-tenancy · OPA · gVisor · Cilium | ⏳ |
@@ -3805,6 +3805,28 @@ trivy image registry.k8s.io/kube-apiserver:v1.37.1
 k get pod -A -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}{" "}{.spec.containers[*].image}{"\n"}{end}'
 ```
 
+#### My lab (Dec 6) — tasks 7–8 (Trivy)
+| Image | Total | HIGH+CRIT | fixable only (`--ignore-unfixed`) | CRITICAL |
+|---|---|---|---|---|
+| nginx:1.19 (Debian 10, EOL) | 423 | 189 | 156 | 42 |
+| nginx:1.27-alpine | — | 80 | — | 3 |
+| httpd:2.4-alpine | — | 14 | — | **0** |
+| registry.k8s.io/kube-apiserver:v1.37.1 | 54 (4 OS + 15 go-runner + 35 kube-apiserver binary) | | | |
+
+- kube-apiserver image is distroless (only 5 Debian packages) → almost all findings are in the **compiled Go binaries** (type `gobinary`) — fixed only by a newer k8s release.
+- 189 → 156 with `--ignore-unfixed`: 33 have no fix → only a different base image removes them. Warning `This OS version is no longer supported` = Debian 10 gets no fixes at all.
+- Even `nginx:1.27-alpine` had 3 CRITICAL → always scan; "new" / "alpine" ≠ clean.
+
+**Exam-ready commands**
+```bash
+trivy image -q -s HIGH,CRITICAL --ignore-unfixed --scanners vuln <img> | grep Total   # -q hides INFO/WARN, --scanners vuln skips slow secret scan
+trivy image -q <img> | grep CVE-2021-23017                                             # one specific CVE
+k -n team get deploy -o custom-columns=NAME:.metadata.name,IMAGE:.spec.template.spec.containers[*].image
+for i in $(k -n team get deploy -o jsonpath='{..image}' | tr ' ' '\n' | sort -u); do echo "== $i"; trivy image -q -s CRITICAL --scanners vuln $i | grep Total; done
+k -n team scale deploy one two --replicas=0
+```
+> Task 8: read images **from the cluster**, don't type them from memory. Watch `-n` (I created `one` in default by mistake).
+
 #### Section summary
 - Vulnerabilities
 - Dependencies
@@ -4072,6 +4094,26 @@ bom generate --image registry.k8s.io/kube-apiserver:v1.37.1 --format json --outp
 bom document outline apiserver.spdx.json | head -40          # tree of packages
 bom document outline apiserver.spdx.json | grep -i <pkg>
 ```
+
+#### My lab (Dec 6) — tasks 9–10
+```bash
+trivy image --format cyclonedx --output nginx.cdx.json nginx:1.27-alpine
+trivy image --format spdx-json --output nginx.spdx.json nginx:1.27-alpine
+jq -r '.components[] | "\(.name) \(.version)"' nginx.cdx.json | grep -iE "ssl|crypto"   # CycloneDX → .components[].version
+jq -r '.packages[] | "\(.name) \(.versionInfo)"' nginx.spdx.json | grep -iE "ssl|crypto" # SPDX → .packages[].versionInfo
+# libcrypto3 3.3.3-r0 · libssl3 3.3.3-r0  (ssl_client = busybox helper, not openssl)
+jq '.components | length' nginx.cdx.json    # 69
+jq '.packages | length' nginx.spdx.json     # 70 (SPDX adds a root package for the image itself)
+trivy sbom -q -s CRITICAL nginx.cdx.json | grep Total    # Total: 3 (CRITICAL: 3) = same as image scan ✅
+```
+- INFO `"--format cyclonedx" disables security scanning` → an SBOM is only the **ingredients list**; scan it separately with `trivy sbom`.
+- **Why scan an SBOM:** re-check for newly published CVEs anytime without pulling/unpacking the image again; fast (text file); works for images you can't access.
+
+| | CycloneDX | SPDX |
+|---|---|---|
+| From | OWASP | Linux Foundation (ISO) |
+| Packages | `.components[]` (`.version`) | `.packages[]` (`.versionInfo`) |
+| Trivy | `--format cyclonedx` | `--format spdx-json` / `spdx` |
 
 > Exam patterns: "Which of these 3 images contains `libcrypto3` version X? Generate an SPDX SBOM of image Y to `/opt/x.spdx`. Scan the given SBOM and write CRITICAL CVEs to a file." → know `trivy image --format`, `trivy sbom`, `bom generate`, `bom document outline`.
 
