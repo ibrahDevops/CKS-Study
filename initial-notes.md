@@ -53,7 +53,7 @@
 |---|---|---|---|
 | 1 | Cluster Hardening (`previous/` cluster) | RBAC 1–3 ✅ (Nov 28) · ServiceAccounts 1–3 ✅ · API restrictions (anon, manual curl, NodeRestriction) ✅ · kubeadm upgrade (patch 1.37.1→1.37.3) ✅ (Nov 30) | ✅ done |
 | 2 | Cluster Setup (`latest/` cluster) | NetworkPolicy 1–3 · Secure Ingress 1–2 · node metadata 1–2 · verify binaries 1–2 · kube-bench (1.1.12 + profiling ×3) — all ✅ Dec 1 | ✅ done |
-| 3 | Supply Chain Security (`latest/` cluster) 🔄 | footprint ✅ · kubesec ✅ · KubeLinter ✅ · conftest k8s + Dockerfile ✅ (Dec 5) · Trivy ✅ · SBOM ✅ · registries/digest ✅ · cosign ✅ (Dec 6) · OPA allow-list · ImagePolicyWebhook | ⏳ |
+| 3 | Supply Chain Security (`latest/` cluster) | footprint ✅ · kubesec ✅ · KubeLinter ✅ · conftest k8s + Dockerfile ✅ (Dec 5) · Trivy ✅ · SBOM ✅ · registries/digest ✅ · cosign ✅ (Dec 6) · OPA allow-list ✅ (Dec 7) · ImagePolicyWebhook ✅ (Dec 7) | ✅ done |
 | 4 | System Hardening | attack surface · AppArmor · seccomp | ⏳ |
 | 5 | Monitoring, Logging & Runtime | /proc + strace · immutability · Falco · audit logs | ⏳ |
 | 6 | Minimize Microservice Vulnerabilities | securityContext · PSS · Secrets · etcd encryption · multi-tenancy · OPA · gVisor · Cilium | ⏳ |
@@ -3962,6 +3962,52 @@ k run test --image=docker.io/nginx          # ✅
 ```
 > Short names like `nginx` are expanded to `docker.io/library/nginx` by the runtime, but the **pod spec** still says `nginx`, and that's what OPA sees.
 
+#### My lab (Dec 7) — task 14 (Gatekeeper allow-list)
+- My Gatekeeper's CRD offered only `v1alpha1,v1beta1` → template must use **`templates.gatekeeper.sh/v1beta1`** (with `v1`: `no matches for kind`). **Check `k get crd constrainttemplates.templates.gatekeeper.sh` before copying YAML.**
+```yaml
+apiVersion: templates.gatekeeper.sh/v1beta1
+kind: ConstraintTemplate
+metadata:
+  name: k8strustedimages
+spec:
+  crd:
+    spec:
+      names:
+        kind: K8sTrustedImages
+  targets:
+  - target: admission.k8s.gatekeeper.sh
+    rego: |
+      package k8strustedimages
+      violation[{"msg": msg}] {
+        image := input.review.object.spec.containers[_].image
+        not startswith(image, "docker.io/")
+        not startswith(image, "registry.k8s.io/")
+        msg := sprintf("not trusted image: %v", [image])
+      }
+---
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: K8sTrustedImages
+metadata:
+  name: pod-trusted-images
+spec:
+  match:
+    kinds:
+    - apiGroups: [""]
+      kinds: ["Pod"]
+    excludedNamespaces: ["kube-system", "gatekeeper-system"]   # ← don't break system pods
+```
+Apply template → wait for its CRD → apply constraint.
+
+| Test | Result |
+|---|---|
+| `k run pod --image=nginx` | **denied** `[pod-trusted-images] not trusted image: nginx` |
+| `k run pod --image=docker.io/nginx` | allowed ✅ |
+| `quay.io/...` | denied |
+
+- **Why short `nginx` is denied:** admission sees the **raw spec text**; runtime expands to `docker.io/library/nginx` only later. Require fully-qualified names (or a mutation policy).
+- **Trap:** without `excludedNamespaces`, the constraint also covers kube-system. Running pods stay (Gatekeeper checks at creation), but the next **recreated** weave pod (`weaveworks/weave-kube`, no prefix) would be denied → node networking breaks later. Check existing violations: `k describe k8strustedimages pod-trusted-images | grep -A20 Violations`.
+- Template = the rule (Rego + new kind) · Constraint = where it applies.
+
 #### ImagePolicyWebhook
 ```
 Api Request → ApiServer → Allow/Deny
@@ -4081,6 +4127,69 @@ Set `defaultAllow: true` → pods are allowed while the service is unreachable (
 Example real backend: https://github.com/flavio/kube-image-bouncer
 
 > **Exam pattern:** "ImagePolicyWebhook is configured but incomplete, fix it": check the flag in `--enable-admission-plugins`, `--admission-control-config-file`, the volume mount, the `kubeConfigFile` path, the `server:` URL, and `defaultAllow` (usually must be `false`).
+
+#### My lab — Topic 3 task 15: ImagePolicyWebhook from scratch (Dec 7)
+**Key idea:** ImagePolicyWebhook has **no rules inside Kubernetes**. For every pod create, the apiserver sends an `ImageReview` (the image names) to an **external backend** and asks "allowed?". All allow/deny logic lives in that backend. In the exam you only configure the **apiserver side**.
+
+**Files in `/etc/kubernetes/admission/`:**
+| File | What it is |
+|---|---|
+| `admission_config.yaml` | AdmissionConfiguration: points to the kubeconf + TTLs + `defaultAllow` |
+| `kubeconf` | kubeconfig *for the backend*: `clusters` = the backend (`server: https://external-service:1234/check-image`, its CA); `users` = the apiserver's client cert/key to authenticate to the backend |
+| `external-cert.pem` / `external-key.pem` | backend server cert (SAN `external-service`, serverAuth) |
+| `apiserver-client-cert.pem` / `-key.pem` | client cert the apiserver presents (CN=kube-apiserver, clientAuth) — **not** the ones in `/etc/kubernetes/pki`, you create your own (or they're given) |
+
+```yaml
+apiVersion: apiserver.config.k8s.io/v1
+kind: AdmissionConfiguration
+plugins:
+  - name: ImagePolicyWebhook
+    configuration:
+      imagePolicy:
+        kubeConfigFile: /etc/kubernetes/admission/kubeconf   # the FILE, not the directory
+        allowTTL: 50
+        denyTTL: 50
+        retryBackoff: 500
+        defaultAllow: false
+```
+
+**Apiserver wiring** (backup first: `cp /etc/kubernetes/manifests/kube-apiserver.yaml ~/apiserver-before-ipw.yaml`):
+```yaml
+    - --enable-admission-plugins=NodeRestriction,ImagePolicyWebhook
+    - --admission-control-config-file=/etc/kubernetes/admission/admission_config.yaml
+    volumeMounts:
+    - mountPath: /etc/kubernetes/admission
+      name: k8s-admission
+      readOnly: true
+  volumes:
+  - hostPath:
+      path: /etc/kubernetes/admission
+      type: DirectoryOrCreate
+    name: k8s-admission
+```
+
+**How to test it (no rules needed — the missing backend IS the test):**
+```bash
+# defaultAllow: false → fail CLOSED
+k run pod --image=nginx
+# Error from server (Forbidden): pods "pod" is forbidden: Post "https://external-service:1234/check-image?timeout=30s": dial tcp: lookup external-service on 172.31.0.2:53: no such host
+
+# switch to fail OPEN
+sed -i 's/defaultAllow: false/defaultAllow: true/' /etc/kubernetes/admission/admission_config.yaml
+crictl stop $(crictl ps -q --name kube-apiserver)     # config is only read at startup → restart
+k run test2 --image=docker.io/nginx
+# pod/test2 created   (full name because the Gatekeeper constraint from task 14 still denies short "nginx")
+
+# revert
+cp ~/apiserver-before-ipw.yaml /etc/kubernetes/manifests/kube-apiserver.yaml
+```
+
+**My troubleshooting:**
+- `unable to read client-cert /etc/kubernetes/admission/apiserver-client-cert.pem ... no such file or directory` → I was reading a log (`6.log`, 09:32) that was written **before** I created the certs (09:34). Kubelet back-off delays the next retry (up to 5 min). Compare log timestamp vs file timestamp; force a retry with `mv manifest /tmp && sleep 5 && mv back`.
+- `kubeConfigFile` pointed at the **directory** → must be the kubeconf **file**.
+- After `crictl stop` I tailed `7.log` and saw Gatekeeper "failing open ... context deadline exceeded" → that was the **old** container's log; the new one writes `8.log`. Gatekeeper warnings at apiserver startup are harmless (webhook not reachable yet, `failurePolicy: Ignore`).
+- Always pick the newest log: `ls -t /var/log/pods/kube-system_kube-apiserver-*/kube-apiserver/ | head -1`
+- Admission plugins stack: a pod must pass **all** of them (ImagePolicyWebhook + Gatekeeper here).
 
 #### Section summary
 - How k8s works with registries
@@ -5015,6 +5124,8 @@ Quick lookup: **error message → section**. Every entry comes from my own lab.
 | `couldn't init admission plugin "ImagePolicyWebhook": no config specified` | Plugin enabled without `--admission-control-config-file` | 9.4 |
 | `pods "x" is forbidden: Post "https://external-service:1234/check-image..."` | ImagePolicyWebhook backend unreachable + `defaultAllow: false` | 9.4 |
 | `tail: cannot open '.../kube-apiserver/4.log'` | Log number changed after restart; `ls` first | 9.4 |
+| `ImagePolicyWebhook ... unable to read client-cert ... no such file` | Log older than the cert files (kubelet back-off) or missing volumeMount; check timestamps / `grep admission` in manifest | 9.4 |
+| `failing open validation.gatekeeper.sh ... context deadline exceeded` at apiserver start | Gatekeeper webhook not reachable yet during startup; harmless (`failurePolicy: Ignore`) | 9.4 |
 | `Could not process manifest file ... did not find expected '-' indicator` | YAML indentation in static pod manifest (only in kubelet log) | 10.3 |
 | `loading audit policy file: unknown group version field ... Kind=Policy` | Typo/misplaced field in audit policy | 10.3 |
 | `AH00099: could not create .../httpd.pid` Read-only file system | readOnlyRootFilesystem without emptyDir for writable path | 10.2 |
@@ -5038,6 +5149,8 @@ Quick lookup: **error message → section**. Every entry comes from my own lab.
 | kube-bench: `Kubernetes version was not auto-detected ... Assuming default version 1.18` | No kubeconfig in container; add `-v /root/.kube:/root/.kube:ro` | 5.5 |
 | cosign `HEAD .../manifests/sha256:...: 404 Not Found` | Signed a digest the registry doesn't have (multi-arch index digest) — use digest from `docker push` output | 9.6 |
 | cosign `no signatures found` / `no matching signatures` | Unsigned / signed with another key | 9.6 |
+| `no matches for kind "ConstraintTemplate" in version "templates.gatekeeper.sh/v1"` | Older Gatekeeper; use the version listed in `k get crd` (v1beta1) | 9.4 |
+| Gatekeeper denies `nginx` but allows `docker.io/nginx` | Admission sees raw spec (short name) | 9.4 |
 | `bash: /dev/fd/63: No such file or directory` | `sudo -i bash <(curl …)`; run `sudo -i` first | 2.4 |
 | `FATA: Inconsistent bridge state detected. Please do 'weave reset'` | Weave leftovers after `kubeadm reset` (OVS `datapath`) | 2.4 |
 | `kubectl create role`: `unknown flag: --name` | Name is positional | 6.2 |
