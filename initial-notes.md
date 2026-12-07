@@ -4197,6 +4197,21 @@ cp ~/apiserver-before-ipw.yaml /etc/kubernetes/manifests/kube-apiserver.yaml
 - Whitelist registries with OPA
 - ImagePolicyWebhook
 
+### 9.x Topic 3 review — lessons from my self-test (Dec 7)
+| My answer / gap | Correct |
+|---|---|
+| `chmod a-w` "because it's for all users" | Both are for all users. On a **directory**, `x` = permission to enter it. `chmod 444` sets exactly `r--r--r--` → **removes `x`** → nobody can read files inside `/etc`. `a-w` only removes `w`, keeps `r-x`. `chmod` must come **before** `USER appuser` (only root can chmod) |
+| kubesec pod-level `runAsNonRoot` ignored ✅ | kubesec checks **container-level** `securityContext`. Command: `docker run -i kubesec/kubesec:512c5e0 scan /dev/stdin < pod.yaml` |
+| `trivy scan -q -s=HIGH,CRITICAL ...`, forgot fix flag | **No `trivy scan`** → `trivy image -q -s HIGH,CRITICAL --ignore-unfixed nginx:1.19` · CVE check: `trivy image -q nginx:1.19 \| grep CVE-2021-23017` |
+| `trivy scan --format=cyclonedx --out=sbom.json nginx:1.19` / `trivy sbom sobs.json` | `trivy image --format cyclonedx --output sbom.json nginx:1.27` → `trivy sbom sbom.json` (read the tag/filename in the question!) |
+| Digest via `-oyaml` → `status.imageID` ✅, then `replace --force` | Faster: `k get pod mypod -o jsonpath='{.status.containerStatuses[0].imageID}'` · `image` is **mutable** on a running pod → `k set image pod/mypod mypod=nginx@sha256:<digest>` (no force needed) |
+| cosign 404 = wrong digest, take it from `docker push` ✅ | Trap: signed the **multi-arch index** digest, not the digest of the image actually pushed |
+| Gatekeeper denies `nginx` — no registry ✅; kube-system "could break upgrades/restarts" ✅ | Admission sees the **raw string** `nginx`; expansion to `docker.io/library/nginx` happens later in containerd. System pods (coredns, kube-proxy, weave, Gatekeeper itself) pull from other registries → blocked on restart |
+| IPW: plugin flag, policy path, certs, kubeconf | Missing: **volumeMount + hostPath volume** for `/etc/kubernetes/admission` (else "no such file") and `kubeConfigFile` → the kubeconf **file**. Exam usually **gives** certs + kubeconf; you fix flags, mount, config path, `defaultAllow` |
+| Backend unreachable, pods still created → `defaultAllow: true` ✅ | `false` = fail closed (exam usually wants this) |
+
+**Weak spots to drill:** `trivy image` (not `scan`) + `--ignore-unfixed`, the `x` bit on directories, the ImagePolicyWebhook volumeMount, and reading tags/filenames exactly.
+
 ### 9.5 SBOM — Software Bill of Materials
 *Curriculum gap section. "Understand your supply chain (e.g. SBOM, CI/CD, artifact repositories)".*
 
