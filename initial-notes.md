@@ -54,7 +54,7 @@
 | 1 | Cluster Hardening (`previous/` cluster) | RBAC 1–3 ✅ (Nov 28) · ServiceAccounts 1–3 ✅ · API restrictions (anon, manual curl, NodeRestriction) ✅ · kubeadm upgrade (patch 1.37.1→1.37.3) ✅ (Nov 30) | ✅ done |
 | 2 | Cluster Setup (`latest/` cluster) | NetworkPolicy 1–3 · Secure Ingress 1–2 · node metadata 1–2 · verify binaries 1–2 · kube-bench (1.1.12 + profiling ×3) — all ✅ Dec 1 | ✅ done |
 | 3 | Supply Chain Security (`latest/` cluster) | footprint ✅ · kubesec ✅ · KubeLinter ✅ · conftest k8s + Dockerfile ✅ (Dec 5) · Trivy ✅ · SBOM ✅ · registries/digest ✅ · cosign ✅ (Dec 6) · OPA allow-list ✅ (Dec 7) · ImagePolicyWebhook ✅ (Dec 7) | ✅ done |
-| 4 | System Hardening (`latest/` cluster) | services ✅ · ports ✅ · packages/users ✅ (Dec 8) · kernel modules · AppArmor basics · aa-genprof · AppArmor in k8s · seccomp RuntimeDefault · seccomp Localhost | 🔄 |
+| 4 | System Hardening (`latest/` cluster) | services ✅ · ports ✅ · packages/users ✅ · kernel modules ✅ (Dec 8) · AppArmor basics · aa-genprof · AppArmor in k8s · seccomp RuntimeDefault · seccomp Localhost | 🔄 |
 | 5 | Monitoring, Logging & Runtime | /proc + strace · immutability · Falco · audit logs | ⏳ |
 | 6 | Minimize Microservice Vulnerabilities | securityContext · PSS · Secrets · etcd encryption · multi-tenancy · OPA · gVisor · Cilium | ⏳ |
 
@@ -2182,6 +2182,27 @@ id backdoor; getent group sudo        # proof: no such user / not in sudo
 | Password login | `usermod -L` / `passwd -l` | `usermod -U` / `passwd -u` |
 | Any login (also SSH keys) | `usermod -s /usr/sbin/nologin` | `usermod -s /bin/bash` |
 | Expire account | `usermod -e 1` | `usermod -e ""` |
+
+**Why remove telnet?** Telnet (1969) has **no encryption**: every keystroke incl. the password goes over TCP 23 as plain text → anyone on the path (same network, compromised switch, ARP spoofing) can read it. SSH first agrees on a secret key and encrypts everything, and the server proves its identity with its host key. Postcard (telnet) vs sealed letter (SSH). Demo: `tcpdump -A -i lo port 23` while `telnet localhost` → password visible. Same reason to remove FTP / plain HTTP.
+
+**Task 4 — Kernel modules** (a module is code inside the running kernel — not a service, not a package)
+```bash
+modinfo sctp          # exists on this kernel? (EC2 aws kernel may need linux-modules-extra-$(uname -r))
+lsmod | grep sctp     # loaded? 3rd column = use count
+modprobe sctp         # load
+modprobe -r sctp      # unload → "FATAL: Module sctp is in use" if use count > 0
+echo -e "blacklist sctp\ninstall sctp /bin/false" > /etc/modprobe.d/sctp.conf
+reboot                # in use → can't unload live → reboot
+lsmod | grep sctp; modprobe sctp; echo "exit code: $?"
+# modprobe: ERROR: ... Error running install command '/bin/false' for module sctp: retcode 1
+# modprobe: ERROR: could not insert 'sctp': Invalid argument   ✅ blocked
+```
+| Line in `/etc/modprobe.d/*.conf` | Blocks auto-load | Blocks manual `modprobe` |
+|---|---|---|
+| `alias net-pf-X off` (Ubuntu's `blacklist-rare-network.conf`) | ✅ by protocol family | ❌ |
+| `blacklist sctp` | ✅ by alias | ❌ |
+| `install sctp /bin/false` | ✅ | ✅ |
+- modprobe reads **every** `.conf` in `/etc/modprobe.d/` → file name doesn't matter. Exam: use the file the task names, else create your own (Ubuntu may overwrite its own files on upgrade).
 
 ---
 
@@ -5199,6 +5220,7 @@ Quick lookup: **error message → section**. Every entry comes from my own lab.
 | `tail: cannot open '.../kube-apiserver/4.log'` | Log number changed after restart; `ls` first | 9.4 |
 | `dpkg -S /usr/bin/<bin>`: no path found matching pattern | Ubuntu 24.04 merged-usr → `dpkg -S <binary-name>` | 7.2 |
 | `lsof: unknown protocol name (5951) in: -i 5951` | Port needs a colon: `lsof -i :<port>` | 7.2 |
+| `modprobe: FATAL: Module sctp is in use` | Use count > 0 → block in `/etc/modprobe.d/` + reboot | 7.2 |
 | `ImagePolicyWebhook ... unable to read client-cert ... no such file` | Log older than the cert files (kubelet back-off) or missing volumeMount; check timestamps / `grep admission` in manifest | 9.4 |
 | `failing open validation.gatekeeper.sh ... context deadline exceeded` at apiserver start | Gatekeeper webhook not reachable yet during startup; harmless (`failurePolicy: Ignore`) | 9.4 |
 | `Could not process manifest file ... did not find expected '-' indicator` | YAML indentation in static pod manifest (only in kubelet log) | 10.3 |
