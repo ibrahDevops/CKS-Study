@@ -54,7 +54,7 @@
 | 1 | Cluster Hardening (`previous/` cluster) | RBAC 1–3 ✅ (Nov 28) · ServiceAccounts 1–3 ✅ · API restrictions (anon, manual curl, NodeRestriction) ✅ · kubeadm upgrade (patch 1.37.1→1.37.3) ✅ (Nov 30) | ✅ done |
 | 2 | Cluster Setup (`latest/` cluster) | NetworkPolicy 1–3 · Secure Ingress 1–2 · node metadata 1–2 · verify binaries 1–2 · kube-bench (1.1.12 + profiling ×3) — all ✅ Dec 1 | ✅ done |
 | 3 | Supply Chain Security (`latest/` cluster) | footprint ✅ · kubesec ✅ · KubeLinter ✅ · conftest k8s + Dockerfile ✅ (Dec 5) · Trivy ✅ · SBOM ✅ · registries/digest ✅ · cosign ✅ (Dec 6) · OPA allow-list ✅ (Dec 7) · ImagePolicyWebhook ✅ (Dec 7) | ✅ done |
-| 4 | System Hardening | attack surface · AppArmor · seccomp | ⏳ |
+| 4 | System Hardening (`latest/` cluster) | services ✅ · ports ✅ · packages/users ✅ (Dec 8) · kernel modules · AppArmor basics · aa-genprof · AppArmor in k8s · seccomp RuntimeDefault · seccomp Localhost | 🔄 |
 | 5 | Monitoring, Logging & Runtime | /proc + strace · immutability · Falco · audit logs | ⏳ |
 | 6 | Minimize Microservice Vulnerabilities | securityContext · PSS · Secrets · etcd encryption · multi-tenancy · OPA · gVisor · Cilium | ⏳ |
 
@@ -2124,6 +2124,64 @@ deluser <user>; usermod -s /usr/sbin/nologin <user>   # remove / lock
 - Applications / services
 - Network / ports
 - Users / IAM
+
+#### My lab — Topic 4 tasks 1–3: attack surface (Dec 8, cks-worker)
+
+**Task 1 — Services**
+```bash
+systemctl list-units --type=service --state=running   # what runs now
+systemctl disable --now ModemManager                  # stop + no start at boot
+systemctl is-active ModemManager; systemctl is-enabled ModemManager   # proof: inactive / disabled
+```
+- `disable` also removed `dbus-org.freedesktop.ModemManager1.service` (D-Bus alias that could start it on demand).
+- **Socket activation trap:** some services (snapd, docker…) have a `.socket` unit that restarts them → `systemctl disable --now snapd.socket` too.
+- Strongest: `systemctl mask <svc>` (linked to /dev/null, nothing can start it; undo `unmask`).
+- `is-enabled` → `not-found` = not installed (snapd is removed by the killer.sh setup script).
+
+**Task 2 — Open ports: who → what binary → service or process → package**
+```bash
+ss -tlnp | grep 8888            # -t TCP -l listening -n numeric -p process (root)
+lsof -i :8888                   # one port (the ':' matters; 'lsof -i 5951' = "unknown protocol")
+ls -l /proc/<PID>/exe           # real binary (process name can lie, exe can't)
+systemctl status <PID>          # which unit owns the PID (service) or a session scope (plain process)
+dpkg -S python3.12              # which package owns the file (-S = search)
+systemctl disable --now sys-monitor   # service → disable; plain process → kill <PID>; "remove it" → apt remove
+```
+- Reading `ss`: `0.0.0.0:` / `*:` = reachable from outside (attack surface); `127.0.0.1:` = localhost only.
+- Practice setup used: a fake unit `sys-monitor.service` running `python3 -m http.server 8888`.
+
+**My mistakes (Task 2):**
+| Mistake | Lesson |
+|---|---|
+| `ls /proc/<PID>/root/usr/local/bin` → saw containerd → `systemctl stop containerd` 😬 | `/proc/<PID>/root` = the process's root FS. For a **host** process that's just the host `/` → irrelevant. Only useful for **container** processes. Stopping containerd breaks the node → `systemctl start containerd` |
+| `systemctl status nc.openbsd` / `python3.12` | `systemctl status` takes a **unit name or PID**, not a binary name |
+| `nc` started by hand isn't a service | Plain process → `kill <PID>` |
+| `dpkg -S /usr/bin/nc.openbsd` → "no path found" | Ubuntu 24.04 merged-usr: dpkg recorded `/bin/...` → search by **file name**: `dpkg -S nc.openbsd` |
+| `dpkg -i python3.12` | `-i` = **install** a .deb! `-S` search · `-l` list · `-r` remove · `-P` purge |
+| `ls /proc/8888/exe` | `/proc/<PID>`, not the port number |
+
+**Task 3 — Packages and users**
+```bash
+dpkg -l | grep telnet                 # ii = installed (check packages, telnet runs via inetd → no systemd unit)
+apt purge -y inetutils-telnetd        # purge = remove + config files
+apt autoremove --purge -y             # leftovers (inetutils-inetd …)
+grep -vE 'nologin|false' /etc/passwd  # users with a login shell (grepping /bin/bash misses sh/zsh)
+getent group sudo                     # sudo:x:27:ubuntu,backdoor → members after last ':'
+id backdoor                           # one user's groups
+usermod -L backdoor                   # lock password (= passwd -l, puts '!' before hash)
+passwd -S backdoor                    # 2nd field: L = locked, P = usable password
+usermod -s /usr/sbin/nologin backdoor # also blocks SSH-key logins
+userdel -r backdoor                   # delete + home dir ("mail spool not found" = harmless)
+id backdoor; getent group sudo        # proof: no such user / not in sudo
+```
+- **Trap:** `telnetd` was a *transitional dummy package* → purging it left the real server `inetutils-telnetd`. Always re-check `dpkg -l` after removing.
+- `getent <db> <key>` queries the system databases (passwd, group, shadow, hosts) the way login does → also finds LDAP/AD users that `grep /etc/passwd` misses.
+
+| Action | Lock | Unlock |
+|---|---|---|
+| Password login | `usermod -L` / `passwd -l` | `usermod -U` / `passwd -u` |
+| Any login (also SSH keys) | `usermod -s /usr/sbin/nologin` | `usermod -s /bin/bash` |
+| Expire account | `usermod -e 1` | `usermod -e ""` |
 
 ---
 
@@ -5139,6 +5197,8 @@ Quick lookup: **error message → section**. Every entry comes from my own lab.
 | `couldn't init admission plugin "ImagePolicyWebhook": no config specified` | Plugin enabled without `--admission-control-config-file` | 9.4 |
 | `pods "x" is forbidden: Post "https://external-service:1234/check-image..."` | ImagePolicyWebhook backend unreachable + `defaultAllow: false` | 9.4 |
 | `tail: cannot open '.../kube-apiserver/4.log'` | Log number changed after restart; `ls` first | 9.4 |
+| `dpkg -S /usr/bin/<bin>`: no path found matching pattern | Ubuntu 24.04 merged-usr → `dpkg -S <binary-name>` | 7.2 |
+| `lsof: unknown protocol name (5951) in: -i 5951` | Port needs a colon: `lsof -i :<port>` | 7.2 |
 | `ImagePolicyWebhook ... unable to read client-cert ... no such file` | Log older than the cert files (kubelet back-off) or missing volumeMount; check timestamps / `grep admission` in manifest | 9.4 |
 | `failing open validation.gatekeeper.sh ... context deadline exceeded` at apiserver start | Gatekeeper webhook not reachable yet during startup; harmless (`failurePolicy: Ignore`) | 9.4 |
 | `Could not process manifest file ... did not find expected '-' indicator` | YAML indentation in static pod manifest (only in kubelet log) | 10.3 |
