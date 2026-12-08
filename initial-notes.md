@@ -54,7 +54,7 @@
 | 1 | Cluster Hardening (`previous/` cluster) | RBAC 1–3 ✅ (Nov 28) · ServiceAccounts 1–3 ✅ · API restrictions (anon, manual curl, NodeRestriction) ✅ · kubeadm upgrade (patch 1.37.1→1.37.3) ✅ (Nov 30) | ✅ done |
 | 2 | Cluster Setup (`latest/` cluster) | NetworkPolicy 1–3 · Secure Ingress 1–2 · node metadata 1–2 · verify binaries 1–2 · kube-bench (1.1.12 + profiling ×3) — all ✅ Dec 1 | ✅ done |
 | 3 | Supply Chain Security (`latest/` cluster) | footprint ✅ · kubesec ✅ · KubeLinter ✅ · conftest k8s + Dockerfile ✅ (Dec 5) · Trivy ✅ · SBOM ✅ · registries/digest ✅ · cosign ✅ (Dec 6) · OPA allow-list ✅ (Dec 7) · ImagePolicyWebhook ✅ (Dec 7) | ✅ done |
-| 4 | System Hardening (`latest/` cluster) | services ✅ · ports ✅ · packages/users ✅ · kernel modules ✅ (Dec 8) · AppArmor basics · aa-genprof · AppArmor in k8s · seccomp RuntimeDefault · seccomp Localhost | 🔄 |
+| 4 | System Hardening (`latest/` cluster) | services ✅ · ports ✅ · packages/users ✅ · kernel modules ✅ · AppArmor basics ✅ (Dec 8) · aa-genprof · AppArmor in k8s · seccomp RuntimeDefault · seccomp Localhost | 🔄 |
 | 5 | Monitoring, Logging & Runtime | /proc + strace · immutability · Falco · audit logs | ⏳ |
 | 6 | Minimize Microservice Vulnerabilities | securityContext · PSS · Secrets · etcd encryption · multi-tenancy · OPA · gVisor · Cilium | ⏳ |
 
@@ -2020,6 +2020,45 @@ k exec secure -- grep Seccomp /proc/1/status        # Seccomp: 2 = filter active
 - AppArmor
 - Seccomp
 - Docker & K8s
+
+#### My lab — Topic 4 task 5: AppArmor basics (Dec 8, cks-worker)
+```bash
+cat /sys/module/apparmor/parameters/enabled   # Y = enabled in kernel
+aa-status                                     # loaded profiles, enforce/complain counts, confined processes
+cat /etc/apparmor.d/usr.sbin.chronyd          # profiles = text files, named after binary path (dots for slashes)
+grep -l "profile tcpdump" /etc/apparmor.d/*   # find the file for a profile name
+```
+`/etc/apparmor.d/deny-tmp-write` (careful: vi first saved it **empty** — check with `ls -l`/`cat`):
+```
+#include <tunables/global>
+
+profile deny-tmp-write flags=(attach_disconnected) {
+  #include <abstractions/base>
+
+  file,
+
+  deny /tmp/** w,
+}
+```
+| Line | Meaning |
+|---|---|
+| `profile deny-tmp-write` | the **name** used in aa-status and Kubernetes |
+| `flags=(attach_disconnected)` | needed for container paths |
+| `#include <abstractions/base>` | basics every program needs |
+| `file,` | allow all file access … |
+| `deny /tmp/** w,` | … except write under /tmp (`**` recursive, `*` one level). `deny` always wins |
+Perms: `r` read · `w` write · `x` exec · `a` append · `l` link · `k` lock · `m` mmap. Every rule ends with a **comma**.
+
+```bash
+apparmor_parser /etc/apparmor.d/deny-tmp-write        # load (enforce)
+apparmor_parser -r -C /etc/apparmor.d/deny-tmp-write  # -r replace, -C complain
+apparmor_parser -r /etc/apparmor.d/deny-tmp-write     # back to enforce
+aa-status | grep -A6 "complain mode"                  # proof
+```
+- **Enforce** = block + log · **Complain** = only log (learn what a program needs).
+- `aa-complain` / `aa-enforce` / `aa-genprof` → `ERROR: Operation {'runbindable'} cannot have a source` = the Python aa-* tools parse **all** profiles and choke on Ubuntu's `passt` profile, not on mine → use `apparmor_parser` (reads only the given file).
+- Loaded ≠ used: `0 processes are in enforce mode` → a profile only acts once attached to a process (aa-exec / k8s `appArmorProfile`).
+- Files in `/etc/apparmor.d/` are reloaded automatically at boot.
 
 ---
 
@@ -5220,6 +5259,7 @@ Quick lookup: **error message → section**. Every entry comes from my own lab.
 | `tail: cannot open '.../kube-apiserver/4.log'` | Log number changed after restart; `ls` first | 9.4 |
 | `dpkg -S /usr/bin/<bin>`: no path found matching pattern | Ubuntu 24.04 merged-usr → `dpkg -S <binary-name>` | 7.2 |
 | `lsof: unknown protocol name (5951) in: -i 5951` | Port needs a colon: `lsof -i :<port>` | 7.2 |
+| `aa-complain`: `ERROR: Operation {'runbindable'} cannot have a source` | aa-* tools choke on Ubuntu's passt profile → use `apparmor_parser -r [-C]` | 7.1 |
 | `modprobe: FATAL: Module sctp is in use` | Use count > 0 → block in `/etc/modprobe.d/` + reboot | 7.2 |
 | `ImagePolicyWebhook ... unable to read client-cert ... no such file` | Log older than the cert files (kubelet back-off) or missing volumeMount; check timestamps / `grep admission` in manifest | 9.4 |
 | `failing open validation.gatekeeper.sh ... context deadline exceeded` at apiserver start | Gatekeeper webhook not reachable yet during startup; harmless (`failurePolicy: Ignore`) | 9.4 |
