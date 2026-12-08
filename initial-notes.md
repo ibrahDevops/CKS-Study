@@ -2057,6 +2057,19 @@ aa-status | grep -A6 "complain mode"                  # proof
 ```
 - **Enforce** = block + log · **Complain** = only log (learn what a program needs).
 - `aa-complain` / `aa-enforce` / `aa-genprof` → `ERROR: Operation {'runbindable'} cannot have a source` = the Python aa-* tools parse **all** profiles and choke on Ubuntu's `passt` profile, not on mine → use `apparmor_parser` (reads only the given file).
+
+**Why that error happens — two different parsers:**
+| Tool | Written in | Reads |
+|---|---|---|
+| `apparmor_parser` | C — the official loader into the kernel | **only the file you give it** |
+| `aa-enforce` / `aa-complain` / `aa-genprof` / `aa-logprof` (apparmor-utils) | Python — **own separate parser** | **every profile in `/etc/apparmor.d/`** first (profiles include each other, so it builds the whole picture) |
+
+Ubuntu's `passt` profile (networking helper for VMs/containers) has a mount rule with the `runbindable` option on `/`. The C parser accepts it (passt loads fine and is in the enforce list); the Python parser in this version misreads `/` as a "source" and rejects it → **any** aa-* command stops, even for an unrelated profile. Version mismatch between Ubuntu packages, not my mistake.
+```bash
+grep -rn runbindable /etc/apparmor.d/          # see the offending rule
+mv /etc/apparmor.d/passt /root/                # workaround if you need aa-* tools
+```
+> Exam rule: an aa-* tool fails with a parse error naming something you didn't write → use `apparmor_parser -r [-C]`, or move the offending profile aside.
 - Loaded ≠ used: `0 processes are in enforce mode` → a profile only acts once attached to a process (aa-exec / k8s `appArmorProfile`).
 - Files in `/etc/apparmor.d/` are reloaded automatically at boot.
 
