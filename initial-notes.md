@@ -54,7 +54,7 @@
 | 1 | Cluster Hardening (`previous/` cluster) | RBAC 1–3 ✅ (Nov 28) · ServiceAccounts 1–3 ✅ · API restrictions (anon, manual curl, NodeRestriction) ✅ · kubeadm upgrade (patch 1.37.1→1.37.3) ✅ (Nov 30) | ✅ done |
 | 2 | Cluster Setup (`latest/` cluster) | NetworkPolicy 1–3 · Secure Ingress 1–2 · node metadata 1–2 · verify binaries 1–2 · kube-bench (1.1.12 + profiling ×3) — all ✅ Dec 1 | ✅ done |
 | 3 | Supply Chain Security (`latest/` cluster) | footprint ✅ · kubesec ✅ · KubeLinter ✅ · conftest k8s + Dockerfile ✅ (Dec 5) · Trivy ✅ · SBOM ✅ · registries/digest ✅ · cosign ✅ (Dec 6) · OPA allow-list ✅ (Dec 7) · ImagePolicyWebhook ✅ (Dec 7) | ✅ done |
-| 4 | System Hardening (`latest/` cluster) | services ✅ · ports ✅ · packages/users ✅ · kernel modules ✅ · AppArmor basics ✅ (Dec 8) · aa-genprof · AppArmor in k8s · seccomp RuntimeDefault · seccomp Localhost | 🔄 |
+| 4 | System Hardening (`latest/` cluster) | services ✅ · ports ✅ · packages/users ✅ · kernel modules ✅ · AppArmor basics ✅ (Dec 8) · aa-genprof ✅ (Dec 9) · AppArmor in k8s · seccomp RuntimeDefault · seccomp Localhost | 🔄 |
 | 5 | Monitoring, Logging & Runtime | /proc + strace · immutability · Falco · audit logs | ⏳ |
 | 6 | Minimize Microservice Vulnerabilities | securityContext · PSS · Secrets · etcd encryption · multi-tenancy · OPA · gVisor · Cilium | ⏳ |
 
@@ -2070,6 +2070,53 @@ grep -rn runbindable /etc/apparmor.d/          # see the offending rule
 mv /etc/apparmor.d/passt /root/                # workaround if you need aa-* tools
 ```
 > Exam rule: an aa-* tool fails with a parse error naming something you didn't write → use `apparmor_parser -r [-C]`, or move the offending profile aside.
+
+#### My lab — Topic 4 task 6: aa-genprof for curl (Dec 9, cks-worker)
+**Unblock the aa-* tools first** — the `runbindable` rule is in an **abstraction**, so move it plus everything that includes it (moving only the abstraction → "include not found" in the profiles using it):
+```bash
+grep -rln runbindable /etc/apparmor.d/            # → abstractions/passt
+grep -rl "abstractions/passt" /etc/apparmor.d/    # → usr.bin.passt, abstractions/passt, abstractions/pasta
+grep -rl "abstractions/pasta" /etc/apparmor.d/    # → only itself
+mkdir -p /root/aa-backup/abstractions && mv /etc/apparmor.d/abstractions/passt /etc/apparmor.d/abstractions/pasta /root/aa-backup/abstractions/ && mv /etc/apparmor.d/usr.bin.passt /root/aa-backup/
+# restore afterwards:
+cp -r /root/aa-backup/* /etc/apparmor.d/ && rm -rf /root/aa-backup
+```
+(Loaded profiles stay in the kernel — moving files changes nothing running.)
+
+**Flow:** `aa-genprof curl` → profile in complain mode → **second terminal**: run `curl -I https://kubernetes.io` → back: **(S)can** → answer each event (A)llow / (D)eny → **(S)ave** → **(F)inish** → enforce mode.
+- 1st try I pressed **F** immediately → nothing learned → near-empty profile → AppArmor denies everything not explicitly allowed.
+- 2nd try: allowed everything → generated `/etc/apparmor.d/usr.bin.curl`:
+```
+abi <abi/3.0>,
+include <tunables/global>
+
+/usr/bin/curl {
+  include <abstractions/base>
+  include <abstractions/nameservice>
+  include <abstractions/ssl_certs>
+
+  /run/systemd/resolve/stub-resolv.conf r,
+  /usr/bin/curl mr,
+  owner /etc/gai.conf r,
+  owner /etc/hosts r,
+  ...
+  deny network,          # ← added by hand
+}
+```
+| Line | Meaning |
+|---|---|
+| `/usr/bin/curl {` | no `profile <name>` → name **is the path** → attaches **automatically** to every run of /usr/bin/curl |
+| `include <abstractions/nameservice>` | contains `network inet stream/dgram` → network allowed even with no `network` line (`grep network /etc/apparmor.d/abstractions/nameservice`) |
+| `/usr/bin/curl mr,` | `m` mmap (needed to execute) + `r` |
+| `owner /etc/hosts r,` | read only if the file is owned by the calling user |
+- vs `profile deny-tmp-write { … }` (name, no path) → attaches to **nothing** automatically → explicit: `aa-exec -p deny-tmp-write <cmd>` or k8s `appArmorProfile`.
+
+```bash
+apparmor_parser -r /etc/apparmor.d/usr.bin.curl && curl -I https://kubernetes.io
+# curl: (6) Could not resolve host: kubernetes.io   ← deny network, wins over the abstraction's allow (even DNS blocked)
+journalctl -k | grep DENIED | grep curl | tail -3  # apparmor="DENIED" operation="create" profile="/usr/bin/curl" family="inet"
+apparmor_parser -R /etc/apparmor.d/usr.bin.curl && rm /etc/apparmor.d/usr.bin.curl   # -R = unload
+```
 - Loaded ≠ used: `0 processes are in enforce mode` → a profile only acts once attached to a process (aa-exec / k8s `appArmorProfile`).
 - Files in `/etc/apparmor.d/` are reloaded automatically at boot.
 
