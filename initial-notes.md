@@ -55,7 +55,7 @@
 | 2 | Cluster Setup (`latest/` cluster) | NetworkPolicy 1–3 · Secure Ingress 1–2 · node metadata 1–2 · verify binaries 1–2 · kube-bench (1.1.12 + profiling ×3) — all ✅ Dec 1 | ✅ done |
 | 3 | Supply Chain Security (`latest/` cluster) | footprint ✅ · kubesec ✅ · KubeLinter ✅ · conftest k8s + Dockerfile ✅ (Dec 5) · Trivy ✅ · SBOM ✅ · registries/digest ✅ · cosign ✅ (Dec 6) · OPA allow-list ✅ (Dec 7) · ImagePolicyWebhook ✅ (Dec 7) | ✅ done |
 | 4 | System Hardening (`latest/` cluster) | services ✅ · ports ✅ · packages/users ✅ · kernel modules ✅ · AppArmor basics ✅ (Dec 8) · aa-genprof ✅ · AppArmor in k8s ✅ · seccomp RuntimeDefault ✅ · seccomp Localhost ✅ (Dec 9) | ✅ done |
-| 5 | Monitoring, Logging & Runtime | /proc + strace · immutability · Falco · audit logs | ⏳ |
+| 5 | Monitoring, Logging & Runtime (`latest/` cluster) | strace ✅ (Dec 10) · /proc investigation · immutability · Falco install · Falco custom rule · audit policy · audit investigation | 🔄 |
 | 6 | Minimize Microservice Vulnerabilities | securityContext · PSS · Secrets · etcd encryption · multi-tenancy · OPA · gVisor · Cilium | ⏳ |
 
 🎓 **All chapters done.** Next: killercoda CKS scenarios → killer.sh session 1 → fix weak areas → killer.sh session 2 → exam.
@@ -4994,6 +4994,53 @@ sed -i 's/suggested_output: true/suggested_output: false/' /etc/falco/falco.yaml
 systemctl restart falco-modern-bpf
 ```
 > Exam: tasks say "change the output format to `time,container-id,container-name,user-name`". Appended fields don't hurt. Useful fields: `%evt.time %container.id %container.name %user.name %proc.name %proc.cmdline %k8s.pod.name %k8s.ns.name`.
+
+#### My lab — Topic 5 task 1: strace (Dec 10, cks-master)
+**Big picture:** a program can't touch files/network/screen itself — it **asks the kernel** (syscall). strace sits in between and prints every request + answer. Same layer seccomp filters.
+
+```bash
+strace ls /                                            # every syscall
+strace ls / 2>&1 | grep -E "openat|getdents|write"     # 2>&1: strace writes to stderr, pipe only carries stdout
+strace -cw ls /                                        # -c count table · -w wall-clock time
+strace -f -p <PID>                                     # attach to running process · -f follow threads/children
+strace -f -cw -p <PID>                                 # summary for running process → Ctrl+C prints table, process keeps running
+```
+**Reading a line:** `openat(AT_FDCWD, "/", O_RDONLY|O_DIRECTORY) = 3` → name(where, what, how) = result (handle 3, or `-1 ENOENT` = failed + error)
+
+| `ls /` syscall | In plain words |
+|---|---|
+| `execve("/usr/bin/ls")` | start the program (always first) |
+| `openat(".../libc.so.6") = 3` + `mmap` | open + load shared libraries (most calls = startup overhead) |
+| `openat(".../C.UTF-8/LC_...") = -1 ENOENT` | locale file not found → tries `C.utf8` (the 12 harmless errors) |
+| `openat(AT_FDCWD, "/", O_DIRECTORY) = 3` | open the directory → **file descriptor 3** (ticket number) |
+| `getdents64(3, …) = 696` / `= 0` | read entries of fd 3 (26 names) / nothing left |
+| `close(3)` | give the ticket back |
+| `write(1, "bin boot etc …")` | write to fd 1 = **stdout** (0 stdin, 2 stderr) |
+| `exit_group(0)` | done, exit code 0 |
+
+**Summary columns:** `% time` share · `seconds`/`usecs/call` total/avg · `calls` · `errors` (failed calls)
+
+**etcd (`attached with 9 threads`, ~20 s):**
+| Syscall | Meaning |
+|---|---|
+| `futex` (68% time) | threads **waiting on locks** — not work |
+| `epoll_pwait` (23%) | **waiting for network events** |
+| `nanosleep` | short sleeps |
+| `clock_gettime` (12,778 calls, most) | time checks for heartbeats/timeouts — cheap |
+| `fdatasync` (26) | **force data to disk** (etcd persisting a write) |
+| `accept4` | accept new connection (apiserver) |
+| `read`/`write` errors | mostly `EAGAIN` = "no data yet" → normal |
+- `[pid 5034]` = which thread · `<unfinished ...>` / `<... resumed>` = another thread printed in between.
+- `read(38, "\27\3\3\0/<\265D…")` = encrypted **TLS** network data (`\27\3\3` = TLS record start).
+> Idle server = mostly waiting (futex/epoll/nanosleep). **Suspicious:** `execve` of shells/tools, `connect` to unknown IPs, `openat` on `/etc/shadow`, secrets, SA tokens.
+
+**Finding the right PID** — `ps aux | grep etcd` is confusing: it also matches **kube-apiserver** (`--etcd-servers=…`, `--etcd-cafile=…`) and the `grep` itself.
+```bash
+pgrep -x etcd                     # -x = exact process NAME → best
+ps -C etcd -o pid,cmd             # -C = select by command name; shows PID + full command line
+pstree -p | grep etcd             # process tree with PIDs → take the top etcd(PID)
+crictl inspect $(crictl ps -q --name etcd) | grep '"pid"' | head -1   # via the container runtime
+```
 
 ---
 
