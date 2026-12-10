@@ -55,7 +55,7 @@
 | 2 | Cluster Setup (`latest/` cluster) | NetworkPolicy 1–3 · Secure Ingress 1–2 · node metadata 1–2 · verify binaries 1–2 · kube-bench (1.1.12 + profiling ×3) — all ✅ Dec 1 | ✅ done |
 | 3 | Supply Chain Security (`latest/` cluster) | footprint ✅ · kubesec ✅ · KubeLinter ✅ · conftest k8s + Dockerfile ✅ (Dec 5) · Trivy ✅ · SBOM ✅ · registries/digest ✅ · cosign ✅ (Dec 6) · OPA allow-list ✅ (Dec 7) · ImagePolicyWebhook ✅ (Dec 7) | ✅ done |
 | 4 | System Hardening (`latest/` cluster) | services ✅ · ports ✅ · packages/users ✅ · kernel modules ✅ · AppArmor basics ✅ (Dec 8) · aa-genprof ✅ · AppArmor in k8s ✅ · seccomp RuntimeDefault ✅ · seccomp Localhost ✅ (Dec 9) | ✅ done |
-| 5 | Monitoring, Logging & Runtime (`latest/` cluster) | strace ✅ (Dec 10) · /proc investigation · immutability · Falco install · Falco custom rule · audit policy · audit investigation | 🔄 |
+| 5 | Monitoring, Logging & Runtime (`latest/` cluster) | strace ✅ · /proc investigation ✅ · immutability ✅ (Dec 10) · Falco install · Falco custom rule · audit policy · audit investigation | 🔄 |
 | 6 | Minimize Microservice Vulnerabilities | securityContext · PSS · Secrets · etcd encryption · multi-tenancy · OPA · gVisor · Cilium | ⏳ |
 
 🎓 **All chapters done.** Next: killercoda CKS scenarios → killer.sh session 1 → fix weak areas → killer.sh session 2 → exam.
@@ -5042,6 +5042,33 @@ pstree -p | grep etcd             # process tree with PIDs → take the top etcd
 crictl inspect $(crictl ps -q --name etcd) | grep '"pid"' | head -1   # via the container runtime
 ```
 
+#### My lab — Topic 5 task 2: /proc investigation (Dec 10)
+Setup: `k create secret generic credit-card --from-literal=cc=1111222233334444` · `k run apache --image=httpd --env=SECRET_TOKEN=s3cr3t-in-env`
+
+**Part A — secret in etcd's open files (cks-master):**
+```bash
+ls -l /proc/$(pgrep -x etcd)/fd | grep db          # 9 -> /var/lib/etcd/member/snap/db  (fd/ entries = symlinks to open files)
+cat /proc/4961/fd/9 | grep -aE "credit-card|1111222233334444"
+# %/registry/secrets/default/credit-card ...
+# cc1111222233334444Opaque      ← plain text, no encryption at rest
+```
+- `grep: (standard input): binary file matches` → the db is binary → **`-a`** = treat binary as text. `-C5` = 5 lines of context.
+- Etcd key format: `/registry/<resource>/<namespace>/<name>`.
+
+**Part B — env secret from the node (where the pod runs):**
+```bash
+k get pod apache -o wide                           # → cks-worker
+pgrep -x httpd | head -1                           # or: crictl inspect $(crictl ps -q --name apache) | grep '"pid"'
+tr '\0' '\n' < /proc/6409/environ | grep SECRET    # SECRET_TOKEN=s3cr3t-in-env
+```
+- `environ` variables are separated by **NUL bytes**, not newlines → `cat` shows one long line, grep says "binary" → `tr '\0' '\n'` (or `grep -a`).
+- Mounted secret files are reachable too: `/proc/<PID>/root/<mount path>`.
+
+**Lesson — who should have root on a node? Only cluster admins.**
+- Root on **any node** = all secrets of all pods on that node (`/proc/<PID>/environ`, `/proc/<PID>/root/`).
+- Root on the **control plane** = **every secret in the cluster** straight from etcd — RBAC doesn't apply.
+- Mitigations: etcd **encryption at rest** (EncryptionConfiguration → db holds ciphertext) · secrets as **files** not env (env leaks to logs/crash dumps/child processes) · restrict node login · RBAC on `pods/exec`.
+
 ---
 
 ### 10.2 Immutability of Containers at Runtime
@@ -5145,6 +5172,59 @@ With RBAC it should be ensured that **only certain people can even edit pod spec
 - Container image level
 - Pod level via Security Context
 - RBAC
+
+#### My lab — Topic 5 task 3: readOnlyRootFilesystem + emptyDir (Dec 10)
+Without volumes nginx crashes:
+```
+mkdir() "/var/cache/nginx/client_temp" failed (30: Read-only file system)
+open() "/run/nginx.pid" failed (30: Read-only file system)
+```
+> Error number tells the layer: **`30: Read-only file system`** = RO root fs · **`1: Operation not permitted`** = seccomp / AppArmor / missing capability.
+
+Fixed pod (correct version):
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: immutable
+spec:
+  volumes:
+  - name: cache
+    emptyDir: {}
+  - name: run
+    emptyDir: {}
+  containers:
+  - name: immutable
+    image: nginx
+    securityContext:
+      readOnlyRootFilesystem: true
+    volumeMounts:
+    - name: cache
+      mountPath: /var/cache/nginx
+    - name: run
+      mountPath: /run
+```
+```bash
+k exec immutable -- touch /test                    # touch: cannot touch '/test': Read-only file system ✅
+k exec immutable -- touch /run/test                # works (emptyDir) ✅
+k exec immutable -- touch /var/cache/nginx/test    # works ✅
+curl http://$(k get pod immutable -o jsonpath='{.status.podIP}')   # Welcome to nginx! ✅
+```
+**My mistakes:**
+| Mistake | Lesson |
+|---|---|
+| Named the pod `immortable` instead of `immutable` | Exam checker looks for the **exact name** → whole task = 0 points. Copy names from the task |
+| Both mounts used volume `nginx`, volume `run` unused | Works (one emptyDir can be mounted twice, shared content) but sloppy; a grader may check `/run` uses `run` |
+
+**Bonus:** `allowPrivilegeEscalation: false` → kernel `no_new_privs` flag → setuid binaries (`sudo`, `su`) can't raise privileges. Typical hardened container:
+```yaml
+    securityContext:
+      readOnlyRootFilesystem: true
+      allowPrivilegeEscalation: false
+      runAsNonRoot: true
+      capabilities:
+        drop: ["ALL"]
+```
 
 ---
 
