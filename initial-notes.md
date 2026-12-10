@@ -2259,6 +2259,32 @@ strace -e trace=mkdir,mkdirat mkdir /tmp/y    # mkdirat(AT_FDCWD, "/tmp/y", 0777
 
 ---
 
+### 7.x Topic 4 review — lessons from my self-test (Dec 10)
+| My answer / gap | Correct |
+|---|---|
+| `cat /proc/<pid>/exe` | Prints the binary (garbage) → `ls -l /proc/<pid>/exe` shows where the link points |
+| `dpkg -l <package>` to find the owner | `-l` = list installed · **`dpkg -S <binary-name>`** = which package owns the file |
+| Extra unit that restarts a service = "a module" | A **`.socket`** unit (socket activation) or D-Bus alias → `systemctl disable --now foo.socket` or `systemctl mask foo` |
+| `passwd -s`, "shows `!`" | **`passwd -S`** → 2nd field **`L`** = locked (the `!` is in `/etc/shadow`) |
+| `/etc/module.d/myfile`, `install dccp false` | **`/etc/modprobe.d/dccp.conf`** with `blacklist dccp` + `install dccp /bin/false` (full path). Reason ✅: blacklist only stops auto-load |
+| apparmor_parser load/complain ✅, `/proc/1/attr/current` ✅ | On the node also: `ps auxZ \| grep <proc>` |
+| AppArmor `CreateContainerError` = "profile doesn't exist" | Not loaded **on the node where the pod runs** (scheduler doesn't know profiles): `k get pod -o wide` → on that node `aa-status \| grep <profile>` → `apparmor_parser` there or pin the pod |
+| `seccomp: type: localhost / profile: ...` | `seccompProfile:` → `type: Localhost` (case-sensitive) → `localhostProfile: profiles/audit.json` (relative to `/var/lib/kubelet/seccomp/`) |
+| `Seccomp: 2` = "enforced" | `2` = **filter mode** (profile decides per syscall) · `0` disabled ✅ · no profile = Unconfined ✅ |
+| Block chmod: "chmod and maybe chmodat", couldn't write JSON | Family: `chmod`, `fchmod`, `fchmodat`, `fchmodat2`. Deny = `SCMP_ACT_ERRNO`. Validate: `jq . file.json > /dev/null && echo OK` |
+
+```json
+{
+  "defaultAction": "SCMP_ACT_ALLOW",
+  "architectures": ["SCMP_ARCH_X86_64", "SCMP_ARCH_X86", "SCMP_ARCH_X32"],
+  "syscalls": [
+    { "names": ["chmod", "fchmod", "fchmodat", "fchmodat2"], "action": "SCMP_ACT_ERRNO" }
+  ]
+}
+```
+
+**Weak spots to drill:** exact field names (`seccompProfile`/`localhostProfile`/`Localhost`), `dpkg -S` vs `-l`, `ls -l /proc/<pid>/exe`, `/etc/modprobe.d/` + `/bin/false`, `passwd -S`, writing the seccomp JSON from memory.
+
 ### 7.2 Reduce Attack Surface (Minimize OS Footprint)
 
 #### Concept
