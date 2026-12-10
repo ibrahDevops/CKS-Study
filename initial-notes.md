@@ -55,7 +55,7 @@
 | 2 | Cluster Setup (`latest/` cluster) | NetworkPolicy 1–3 · Secure Ingress 1–2 · node metadata 1–2 · verify binaries 1–2 · kube-bench (1.1.12 + profiling ×3) — all ✅ Dec 1 | ✅ done |
 | 3 | Supply Chain Security (`latest/` cluster) | footprint ✅ · kubesec ✅ · KubeLinter ✅ · conftest k8s + Dockerfile ✅ (Dec 5) · Trivy ✅ · SBOM ✅ · registries/digest ✅ · cosign ✅ (Dec 6) · OPA allow-list ✅ (Dec 7) · ImagePolicyWebhook ✅ (Dec 7) | ✅ done |
 | 4 | System Hardening (`latest/` cluster) | services ✅ · ports ✅ · packages/users ✅ · kernel modules ✅ · AppArmor basics ✅ (Dec 8) · aa-genprof ✅ · AppArmor in k8s ✅ · seccomp RuntimeDefault ✅ · seccomp Localhost ✅ (Dec 9) | ✅ done |
-| 5 | Monitoring, Logging & Runtime (`latest/` cluster) | strace ✅ · /proc investigation ✅ · immutability ✅ (Dec 10) · Falco install · Falco custom rule · audit policy · audit investigation | 🔄 |
+| 5 | Monitoring, Logging & Runtime (`latest/` cluster) | strace ✅ · /proc investigation ✅ · immutability ✅ · Falco install ✅ (Dec 10) · Falco custom rule · audit policy · audit investigation | 🔄 |
 | 6 | Minimize Microservice Vulnerabilities | securityContext · PSS · Secrets · etcd encryption · multi-tenancy · OPA · gVisor · Cilium | ⏳ |
 
 🎓 **All chapters done.** Next: killercoda CKS scenarios → killer.sh session 1 → fix weak areas → killer.sh session 2 → exam.
@@ -5069,6 +5069,54 @@ tr '\0' '\n' < /proc/6409/environ | grep SECRET    # SECRET_TOKEN=s3cr3t-in-env
 - Root on the **control plane** = **every secret in the cluster** straight from etcd — RBAC doesn't apply.
 - Mitigations: etcd **encryption at rest** (EncryptionConfiguration → db holds ciphertext) · secrets as **files** not env (env leaks to logs/crash dumps/child processes) · restrict node login · RBAC on `pods/exec`.
 
+#### My lab — Topic 5 task 4: Falco install + default rule (Dec 10, cks-worker)
+**Trap:** the course script installed **Falco 0.32.1** (2022) → only the old **kernel-module** driver → DKMS build fails on kernel 7.0 (`Error! Bad return status for module build`, `dpkg ... exit status 10`). Fix = current Falco + **modern eBPF** (no compiling):
+```bash
+apt purge -y falco; dkms remove falco/2.0.0+driver --all; rm -f /etc/apt/sources.list.d/falcosecurity.list /var/crash/falco.0.crash
+curl -fsSL https://falco.org/repo/falcosecurity-packages.asc | gpg --dearmor -o /usr/share/keyrings/falco-archive-keyring.gpg   # apt-key is deprecated
+echo "deb [signed-by=/usr/share/keyrings/falco-archive-keyring.gpg] https://download.falco.org/packages/deb stable main" > /etc/apt/sources.list.d/falcosecurity.list
+apt-get update && FALCO_FRONTEND=noninteractive FALCO_DRIVER_CHOICE=modern_ebpf apt-get install -y falco
+falco --version; systemctl status falco-modern-bpf --no-pager   # 0.45.2, active (running)
+```
+| File | Purpose |
+|---|---|
+| `/etc/falco/falco.yaml` (+ `config.d/`) | **how Falco runs**: output format, outputs, driver |
+| `/etc/falco/falco_rules.yaml` | default rules — **don't edit** (updates overwrite) |
+| `/etc/falco/falco_rules.local.yaml` | **my rules/overrides** — loaded after the default → wins |
+
+**Trigger + find:**
+```bash
+journalctl -fu falco-modern-bpf                       # worker: watch live
+k exec apache -it -- bash                             # master: trigger
+# Notice A shell was spawned in a container with an attached terminal | evt_type=execve user=root ... container_name=apache k8s_pod_name=apache
+grep -n -C15 "A shell was spawned in a container with an attached terminal" /etc/falco/falco_rules.yaml | grep "rule:"   # -C5 not enough → widen
+grep -n -A20 "rule: Terminal shell in container" /etc/falco/falco_rules.yaml
+```
+- The normal output does **not** show the rule name — only the rule's `output:` text → grep the text, look above it.
+```yaml
+- rule: Terminal shell in container
+  desc: ...
+  condition: >
+    spawned_process                 # new process (execve)
+    and container                   # inside a container
+    and shell_procs                 # bash/sh/zsh…
+    and proc.tty != 0               # terminal attached (= the -t in exec -it; without -t no alert)
+    and container_entrypoint
+    and not user_expected_terminal_shell_in_container_conditions   # empty exception hook
+  output: A shell was spawned in a container with an attached terminal | evt_type=%evt.type user=%user.name ...
+  priority: NOTICE
+  tags: [maturity_stable, container, shell, mitre_execution, T1059]
+```
+- `spawned_process`, `container`, `shell_procs` = **macros** (reusable building blocks in the same file).
+
+**JSON output → rule name in every alert:**
+```bash
+grep -n "^json_output" /etc/falco/falco.yaml          # 657:json_output: false  (CONFIG file, not falco_rules.yaml!)
+sed -i 's/^json_output: false/json_output: true/' /etc/falco/falco.yaml && systemctl restart falco-modern-bpf
+# {"output":"...","priority":"Notice","rule":"Terminal shell in container","source":"syscall","tags":[...],"time":"..."}
+journalctl -u falco-modern-bpf -o cat -n 20 | grep '^{' | jq -r '"\(.priority) \(.rule)"'   # -o cat = message only
+```
+
 ---
 
 ### 10.2 Immutability of Containers at Runtime
@@ -5638,6 +5686,7 @@ Quick lookup: **error message → section**. Every entry comes from my own lab.
 | `pod updates may not change fields other than spec.containers[*].image...` | `apply` on an existing pod name; securityContext immutable → new name or delete/recreate | 7.1 |
 | `cannot load seccomp profile ".../seccomp/profiles/x.json": ... no such file or directory` | Profile missing on that node or wrong path (relative to `/var/lib/kubelet/seccomp/`) | 7.1 |
 | `[emerg] mkdir() ... failed (1: Operation not permitted)` + CrashLoopBackOff | Seccomp profile blocks a syscall the app needs (profile works!) | 7.1 |
+| Falco: `Error! Bad return status for module build on kernel` / `post-installation script ... exit status 10` | Old Falco (0.32) kernel module can't build on new kernel → purge, install current with `FALCO_DRIVER_CHOICE=modern_ebpf` | 10.1 |
 | `modprobe: FATAL: Module sctp is in use` | Use count > 0 → block in `/etc/modprobe.d/` + reboot | 7.2 |
 | `ImagePolicyWebhook ... unable to read client-cert ... no such file` | Log older than the cert files (kubelet back-off) or missing volumeMount; check timestamps / `grep admission` in manifest | 9.4 |
 | `failing open validation.gatekeeper.sh ... context deadline exceeded` at apiserver start | Gatekeeper webhook not reachable yet during startup; harmless (`failurePolicy: Ignore`) | 9.4 |
