@@ -55,7 +55,7 @@
 | 2 | Cluster Setup (`latest/` cluster) | NetworkPolicy 1–3 · Secure Ingress 1–2 · node metadata 1–2 · verify binaries 1–2 · kube-bench (1.1.12 + profiling ×3) — all ✅ Dec 1 | ✅ done |
 | 3 | Supply Chain Security (`latest/` cluster) | footprint ✅ · kubesec ✅ · KubeLinter ✅ · conftest k8s + Dockerfile ✅ (Dec 5) · Trivy ✅ · SBOM ✅ · registries/digest ✅ · cosign ✅ (Dec 6) · OPA allow-list ✅ (Dec 7) · ImagePolicyWebhook ✅ (Dec 7) | ✅ done |
 | 4 | System Hardening (`latest/` cluster) | services ✅ · ports ✅ · packages/users ✅ · kernel modules ✅ · AppArmor basics ✅ (Dec 8) · aa-genprof ✅ · AppArmor in k8s ✅ · seccomp RuntimeDefault ✅ · seccomp Localhost ✅ (Dec 9) | ✅ done |
-| 5 | Monitoring, Logging & Runtime (`latest/` cluster) | strace ✅ · /proc investigation ✅ · immutability ✅ · Falco install ✅ (Dec 10) · Falco custom rule · audit policy · audit investigation | 🔄 |
+| 5 | Monitoring, Logging & Runtime (`latest/` cluster) | strace ✅ · /proc investigation ✅ · immutability ✅ · Falco install ✅ (Dec 10) · Falco custom rule ✅ · audit policy ✅ (Dec 11) · audit investigation | 🔄 |
 | 6 | Minimize Microservice Vulnerabilities | securityContext · PSS · Secrets · etcd encryption · multi-tenancy · OPA · gVisor · Cilium | ⏳ |
 
 🎓 **All chapters done.** Next: killercoda CKS scenarios → killer.sh session 1 → fix weak areas → killer.sh session 2 → exam.
@@ -5117,6 +5117,50 @@ sed -i 's/^json_output: false/json_output: true/' /etc/falco/falco.yaml && syste
 journalctl -u falco-modern-bpf -o cat -n 20 | grep '^{' | jq -r '"\(.priority) \(.rule)"'   # -o cat = message only
 ```
 
+#### My lab — Topic 5 task 5: Falco override + custom rule (Dec 11, cks-worker)
+Everything in **`/etc/falco/falco_rules.local.yaml`** (loaded last → wins; never edit `falco_rules.yaml`).
+
+**Override an existing rule** — either copy the whole rule with the same name (what I did; same name = replaces it) or the short way:
+```yaml
+- rule: Terminal shell in container
+  output: SHELL!!! time=%evt.time user=%user.name container=%container.name pod=%k8s.pod.name
+  priority: WARNING
+  override:
+    output: replace
+    priority: replace
+```
+**New rule:**
+```yaml
+- rule: Package management in container
+  desc: Package manager run inside a container
+  condition: >
+    spawned_process
+    and container
+    and proc.name in (apt, apt-get, dpkg)
+  output: PACKAGE MANAGER!!! time=%evt.time user=%user.name container=%container.name pod=%k8s.pod.name cmd=%proc.cmdline
+  priority: ERROR
+```
+**My mistakes:**
+| Mistake | Lesson |
+|---|---|
+| `condition: apt and apt-get and dpkg` → `LOAD_ERR_COMPILE_CONDITION ... unexpected token after 'apt'` | A condition compares **fields**: `proc.name in (apt, apt-get, dpkg)` |
+| `and` between names | One process can't have 3 names → never fires. Use `or` / `in (...)` |
+| No `spawned_process and container` | Would fire on every syscall of apt, also on the host |
+| Priority WARNING | Task said **ERROR** |
+| "Falco stops apt-get" | **Falco never blocks** — detection/alerting only. Blocking = seccomp / AppArmor / admission |
+| Fixed the file but no alert | Hot reload had failed (`Critical Falco internal: hot restart failure`) → Falco **silently keeps the old rules**. No new `Loading rules from:` line in the log = not loaded |
+
+```bash
+systemctl restart falco-modern-bpf && sleep 3 && journalctl -u falco-modern-bpf -n 8 --no-pager   # want: falco_rules.local.yaml | schema validation: ok, no LOAD_ERR
+k exec pod -- apt-get update
+journalctl -u falco-modern-bpf -n 5 --no-pager | grep -i package
+# Warning SHELL!!! time=10:15:57... user=root container=pod pod=pod ...
+# Error PACKAGE MANAGER!!! time=10:15:59... user=root container=pod pod=pod ...   (×4)
+```
+- **4 alerts for one apt-get:** rule fires per new process; apt-get spawns helpers (`dpkg --print-foreign-architectures`, sub-apt-get…) → each `execve` = one alert. `%proc.cmdline` shows which.
+- Fields appended after my output (`container_id=… k8s_ns_name=…`) = `append_output.suggested_output: true` in falco.yaml — harmless.
+> Exam habit: after editing Falco rules → **restart + read the startup log**. Broken rule file ≠ Falco down.
+
 ---
 
 ### 10.2 Immutability of Containers at Runtime
@@ -5450,6 +5494,71 @@ k run x --image=nginx && grep '"name":"x"' /etc/kubernetes/audit/logs/audit.log 
 - How to filter these (Audit Policy)
 - How to investigate logs
 
+#### My lab — Topic 5 task 6: audit policy (Dec 11, cks-master)
+`/etc/kubernetes/audit/policy.yaml`:
+```yaml
+apiVersion: audit.k8s.io/v1
+kind: Policy
+omitStages:
+  - "RequestReceived"          # skip the duplicate "request arrived" entry, keep ResponseComplete
+rules:
+  - level: None                # most specific first — FIRST MATCH WINS
+    verbs: ["get", "watch", "list"]
+
+  - level: Metadata
+    resources:
+    - group: ""
+      resources: ["secrets"]
+
+  - level: RequestResponse     # catch-all LAST, no resources/verbs
+```
+**My first attempt (wrong):** RequestResponse catch-all **first** (later rules never reached) and `resources: [" "]` (= a resource named "space" → matches nothing). Catch-all = a rule with no selectors at the bottom.
+
+**apiserver** (backup first: `cp /etc/kubernetes/manifests/kube-apiserver.yaml ~/apiserver-before-audit.yaml`):
+```yaml
+    - --audit-policy-file=/etc/kubernetes/audit/policy.yaml
+    - --audit-log-path=/etc/kubernetes/audit/logs/audit.log
+    - --audit-log-maxbackup=5          # number of rotated files
+    - --audit-log-maxsize=100          # MB
+    # (--audit-log-maxage=<days> if asked)
+    volumeMounts:
+    - mountPath: /etc/kubernetes/audit/policy.yaml
+      name: audit
+      readOnly: true
+    - mountPath: /etc/kubernetes/audit/logs
+      name: audit-log
+      readOnly: false                  # apiserver must WRITE the log
+  volumes:
+  - hostPath:
+      path: /etc/kubernetes/audit/policy.yaml
+      type: File                       # file must already exist, else pod won't start
+    name: audit
+  - hostPath:
+      path: /etc/kubernetes/audit/logs
+      type: DirectoryOrCreate
+    name: audit-log
+```
+(Alternative: one writable mount of the whole `/etc/kubernetes/audit` folder.)
+
+**Proof:**
+```bash
+k create secret generic audit-test --from-literal=pw=supersecret
+grep audit-test /etc/kubernetes/audit/logs/audit.log | tail -1 | jq '{level, verb, requestObject}'
+# { "level": "Metadata", "verb": "create", "requestObject": null }      ← value NOT in the log ✅
+k create configmap audit-cm --from-literal=a=b
+grep audit-cm /etc/kubernetes/audit/logs/audit.log | tail -1 | jq '{level, requestObject}'
+# { "level": "RequestResponse", "requestObject": { "kind": "ConfigMap", ..., "data": { "a": "b" } } }
+```
+| Level | Logged | Use |
+|---|---|---|
+| `None` | nothing | noisy reads (get/list/watch), health checks |
+| `Metadata` | who/what/when/result, **no body** | **Secrets** — see *that* it was touched, never the value |
+| `Request` | + request body | what someone tried to create/change |
+| `RequestResponse` | + response body | full forensics on sensitive changes |
+- Why: Secrets at Request/RequestResponse = **plain-text values in the log file**; logging all reads = disk full in hours (controllers poll constantly).
+- Useful fields in an entry: `user.username`, `verb`, `objectRef.{resource,namespace,name}`, `responseStatus.code`, `sourceIPs`, `userAgent`, `annotations."authorization.k8s.io/reason"` (which RBAC binding allowed it).
+- After an apiserver restart, kube-scheduler/controller-manager briefly show `0/1` while re-acquiring leader leases → normal.
+
 ## 11. Quick Reference
 
 ### Key paths
@@ -5687,6 +5796,8 @@ Quick lookup: **error message → section**. Every entry comes from my own lab.
 | `cannot load seccomp profile ".../seccomp/profiles/x.json": ... no such file or directory` | Profile missing on that node or wrong path (relative to `/var/lib/kubelet/seccomp/`) | 7.1 |
 | `[emerg] mkdir() ... failed (1: Operation not permitted)` + CrashLoopBackOff | Seccomp profile blocks a syscall the app needs (profile works!) | 7.1 |
 | Falco: `Error! Bad return status for module build on kernel` / `post-installation script ... exit status 10` | Old Falco (0.32) kernel module can't build on new kernel → purge, install current with `FALCO_DRIVER_CHOICE=modern_ebpf` | 10.1 |
+| Falco `LOAD_ERR_COMPILE_CONDITION ... unexpected token after 'apt'` | Condition needs fields: `proc.name in (a, b)` | 10.1 |
+| Falco `hot restart failure` then no alert from fixed rule | Old rules kept → `systemctl restart` + check startup log | 10.1 |
 | `modprobe: FATAL: Module sctp is in use` | Use count > 0 → block in `/etc/modprobe.d/` + reboot | 7.2 |
 | `ImagePolicyWebhook ... unable to read client-cert ... no such file` | Log older than the cert files (kubelet back-off) or missing volumeMount; check timestamps / `grep admission` in manifest | 9.4 |
 | `failing open validation.gatekeeper.sh ... context deadline exceeded` at apiserver start | Gatekeeper webhook not reachable yet during startup; harmless (`failurePolicy: Ignore`) | 9.4 |
