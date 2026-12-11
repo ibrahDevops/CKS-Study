@@ -55,7 +55,7 @@
 | 2 | Cluster Setup (`latest/` cluster) | NetworkPolicy 1–3 · Secure Ingress 1–2 · node metadata 1–2 · verify binaries 1–2 · kube-bench (1.1.12 + profiling ×3) — all ✅ Dec 1 | ✅ done |
 | 3 | Supply Chain Security (`latest/` cluster) | footprint ✅ · kubesec ✅ · KubeLinter ✅ · conftest k8s + Dockerfile ✅ (Dec 5) · Trivy ✅ · SBOM ✅ · registries/digest ✅ · cosign ✅ (Dec 6) · OPA allow-list ✅ (Dec 7) · ImagePolicyWebhook ✅ (Dec 7) | ✅ done |
 | 4 | System Hardening (`latest/` cluster) | services ✅ · ports ✅ · packages/users ✅ · kernel modules ✅ · AppArmor basics ✅ (Dec 8) · aa-genprof ✅ · AppArmor in k8s ✅ · seccomp RuntimeDefault ✅ · seccomp Localhost ✅ (Dec 9) | ✅ done |
-| 5 | Monitoring, Logging & Runtime (`latest/` cluster) | strace ✅ · /proc investigation ✅ · immutability ✅ · Falco install ✅ (Dec 10) · Falco custom rule ✅ · audit policy ✅ (Dec 11) · audit investigation | 🔄 |
+| 5 | Monitoring, Logging & Runtime (`latest/` cluster) | strace ✅ · /proc investigation ✅ · immutability ✅ · Falco install ✅ (Dec 10) · Falco custom rule ✅ · audit policy ✅ · audit investigation ✅ (Dec 11) | ✅ done |
 | 6 | Minimize Microservice Vulnerabilities | securityContext · PSS · Secrets · etcd encryption · multi-tenancy · OPA · gVisor · Cilium | ⏳ |
 
 🎓 **All chapters done.** Next: killercoda CKS scenarios → killer.sh session 1 → fix weak areas → killer.sh session 2 → exam.
@@ -5559,6 +5559,41 @@ grep audit-cm /etc/kubernetes/audit/logs/audit.log | tail -1 | jq '{level, reque
 - Useful fields in an entry: `user.username`, `verb`, `objectRef.{resource,namespace,name}`, `responseStatus.code`, `sourceIPs`, `userAgent`, `annotations."authorization.k8s.io/reason"` (which RBAC binding allowed it).
 - After an apiserver restart, kube-scheduler/controller-manager briefly show `0/1` while re-acquiring leader leases → normal.
 
+#### My lab — Topic 5 task 7: audit investigation (Dec 11)
+Scenario: secret `audit-test` disappeared → who, when, which binding, what else?
+```bash
+grep audit-test /etc/kubernetes/audit/logs/audit.log | jq '{who: .user.username, as: .impersonatedUser.username, verb, time: .requestReceivedTimestamp, why: .annotations."authorization.k8s.io/reason"}'
+# "who": "kubernetes-admin", "as": "system:serviceaccount:default:sneaky", "verb": "delete",
+# "time": "2026-12-11T15:06:11.804737Z",
+# "why": "RBAC: allowed by RoleBinding \"sneaky-rb/default\" of Role \"secret-admin\" to ServiceAccount \"sneaky/default\""
+
+# everything sneaky did with secrets:
+jq -c 'select(.impersonatedUser.username=="system:serviceaccount:default:sneaky" or .user.username=="system:serviceaccount:default:sneaky") | select(.objectRef.resource=="secrets") | {verb, name: .objectRef.name, time: .requestReceivedTimestamp, code: .responseStatus.code}' /etc/kubernetes/audit/logs/audit.log
+# {"verb":"delete","name":"audit-test",...,"code":200}
+# {"verb":"create","name":"backdoor",...,"code":201}
+
+# exam shortcut — grep filters, jq only formats:
+grep sneaky audit.log | grep secrets | jq -c '{verb, name: .objectRef.name, code: .responseStatus.code}'
+```
+- **Impersonation:** `user.username` = the **real** actor (kubernetes-admin, via `--as=`), `impersonatedUser.username` = the identity **RBAC checked** (sneaky). Report both. A stolen SA token → `user.username` is the SA itself, no `impersonatedUser`.
+- Codes: `200` OK · `201` Created · `403` Forbidden (denied attempt — also worth looking for!).
+
+**My jq mistakes:**
+| Wrote | Problem | Correct |
+|---|---|---|
+| `{user, verb, RBAC}` → `"RBAC": null` | No field called RBAC; jq returns null for missing fields | `why: .annotations."authorization.k8s.io/reason"` |
+| `{user.username, impersonatedUser.username}` → `syntax error, unexpected FIELD` | Short form `{verb}` only for **top-level** keys | nested needs `name: .path` → `who: .user.username` |
+
+**Building jq step by step** (check output after each pipe):
+| Block | Pattern |
+|---|---|
+| filter | `select(.field=="value")` |
+| nested field | `.user.username` · `.objectRef.name` |
+| two conditions | `select(.a=="x" and .b=="y")` |
+| pick fields | `{verb, name: .objectRef.name}` |
+| key with dots/slash | `.annotations."authorization.k8s.io/reason"` |
+| one line each | `jq -c` |
+
 ## 11. Quick Reference
 
 ### Key paths
@@ -5798,6 +5833,7 @@ Quick lookup: **error message → section**. Every entry comes from my own lab.
 | Falco: `Error! Bad return status for module build on kernel` / `post-installation script ... exit status 10` | Old Falco (0.32) kernel module can't build on new kernel → purge, install current with `FALCO_DRIVER_CHOICE=modern_ebpf` | 10.1 |
 | Falco `LOAD_ERR_COMPILE_CONDITION ... unexpected token after 'apt'` | Condition needs fields: `proc.name in (a, b)` | 10.1 |
 | Falco `hot restart failure` then no alert from fixed rule | Old rules kept → `systemctl restart` + check startup log | 10.1 |
+| jq `syntax error, unexpected FIELD, expecting '}'` | Nested field in short form → `name: .a.b` | 10.3 |
 | `modprobe: FATAL: Module sctp is in use` | Use count > 0 → block in `/etc/modprobe.d/` + reboot | 7.2 |
 | `ImagePolicyWebhook ... unable to read client-cert ... no such file` | Log older than the cert files (kubelet back-off) or missing volumeMount; check timestamps / `grep admission` in manifest | 9.4 |
 | `failing open validation.gatekeeper.sh ... context deadline exceeded` at apiserver start | Gatekeeper webhook not reachable yet during startup; harmless (`failurePolicy: Ignore`) | 9.4 |
