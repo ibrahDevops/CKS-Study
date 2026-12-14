@@ -56,7 +56,7 @@
 | 3 | Supply Chain Security (`latest/` cluster) | footprint ✅ · kubesec ✅ · KubeLinter ✅ · conftest k8s + Dockerfile ✅ (Dec 5) · Trivy ✅ · SBOM ✅ · registries/digest ✅ · cosign ✅ (Dec 6) · OPA allow-list ✅ (Dec 7) · ImagePolicyWebhook ✅ (Dec 7) | ✅ done |
 | 4 | System Hardening (`latest/` cluster) | services ✅ · ports ✅ · packages/users ✅ · kernel modules ✅ · AppArmor basics ✅ (Dec 8) · aa-genprof ✅ · AppArmor in k8s ✅ · seccomp RuntimeDefault ✅ · seccomp Localhost ✅ (Dec 9) | ✅ done |
 | 5 | Monitoring, Logging & Runtime (`latest/` cluster) | strace ✅ · /proc investigation ✅ · immutability ✅ · Falco install ✅ (Dec 10) · Falco custom rule ✅ · audit policy ✅ · audit investigation ✅ (Dec 11) | ✅ done |
-| 6 | Minimize Microservice Vulnerabilities (`latest/` cluster) | securityContext ✅ (Dec 14) · PSS · Secrets · etcd encryption · multi-tenancy · OPA · gVisor · Cilium | 🔄 |
+| 6 | Minimize Microservice Vulnerabilities (`latest/` cluster) | securityContext ✅ · PSS ✅ (Dec 14) · Secrets · etcd encryption · multi-tenancy · OPA · gVisor · Cilium | 🔄 |
 
 🎓 **All chapters done.** Next: killercoda CKS scenarios → killer.sh session 1 → fix weak areas → killer.sh session 2 → exam.
 
@@ -3367,6 +3367,58 @@ plugins:
 apiserver: `--admission-control-config-file=/etc/kubernetes/admission/admission_config.yaml` **+ volumeMount + hostPath** (same rule as always). Namespace labels override the defaults.
 
 > Exam patterns: "pods in ns X must not run privileged" → label `enforce=baseline`; "delete pods violating …" → label, then `k delete pod` and watch which are rejected on recreate; "find why deployment has 0 pods" → events/RS.
+
+#### My lab — Topic 6 task 2: PSS via namespace labels (Dec 14)
+**PSS** = 3 built-in rule sets · **PSA** = admission plugin already in the apiserver (nothing to install) · switched on **per namespace with a label**: `pod-security.kubernetes.io/<mode>=<level>`
+| Level | Blocks |
+|---|---|
+| `privileged` | nothing |
+| `baseline` | obviously dangerous: `privileged`, hostNetwork/PID/IPC, hostPath, added caps |
+| `restricted` | baseline **+** must set runAsNonRoot, drop ALL, seccomp RuntimeDefault/Localhost, allowPrivilegeEscalation false |
+
+| Mode | Non-compliant pod |
+|---|---|
+| `enforce` | **rejected** |
+| `warn` | created + kubectl **warning** |
+| `audit` | created + note in **audit log** |
+```bash
+k create ns team-blue
+k label ns team-blue pod-security.kubernetes.io/enforce=baseline
+k get ns team-blue --show-labels
+k apply -f priv-pod.yaml -n team-blue
+# Error ... violates PodSecurity "baseline:latest": privileged (container "priv-pod" must not set securityContext.privileged=true)
+k label ns team-blue pod-security.kubernetes.io/enforce=restricted --overwrite     # --overwrite: label exists
+k run nginx --image=nginx -n team-blue
+# violates PodSecurity "restricted:latest": allowPrivilegeEscalation != false ..., unrestricted capabilities (... drop=["ALL"]),
+# runAsNonRoot != true ..., seccompProfile (... "RuntimeDefault" or "Localhost")   ← the error IS the checklist
+k label ns default pod-security.kubernetes.io/warn=restricted --overwrite
+k run nginx3 --image=nginx    # Warning: would violate PodSecurity "restricted:latest": ... → pod/nginx3 created
+```
+Pod that passes restricted (busybox — **nginx image runs as root** → with runAsNonRoot: `CreateContainerConfigError: container has runAsNonRoot and image will run as root`; alternative `nginxinc/nginx-unprivileged`, uid 101):
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: busybox
+  namespace: team-blue
+spec:
+  securityContext:
+    runAsUser: 1000
+    runAsGroup: 3000
+  containers:
+  - name: busybox
+    image: busybox
+    command: ["sleep", "3600"]
+    securityContext:
+      allowPrivilegeEscalation: false
+      runAsNonRoot: true                # pod OR container level
+      capabilities:
+        drop: ["ALL"]
+      seccompProfile:                   # pod OR container level
+        type: RuntimeDefault
+```
+**My mistake:** bonus with `warn=baseline` → plain nginx passes baseline → no warning, tested nothing. Read the level in the task.
+- PSA checks only **at creation** → `priv-pod` kept running in `default` after labelling.
 
 ---
 
