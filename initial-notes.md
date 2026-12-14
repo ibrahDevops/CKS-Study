@@ -56,7 +56,7 @@
 | 3 | Supply Chain Security (`latest/` cluster) | footprint ✅ · kubesec ✅ · KubeLinter ✅ · conftest k8s + Dockerfile ✅ (Dec 5) · Trivy ✅ · SBOM ✅ · registries/digest ✅ · cosign ✅ (Dec 6) · OPA allow-list ✅ (Dec 7) · ImagePolicyWebhook ✅ (Dec 7) | ✅ done |
 | 4 | System Hardening (`latest/` cluster) | services ✅ · ports ✅ · packages/users ✅ · kernel modules ✅ · AppArmor basics ✅ (Dec 8) · aa-genprof ✅ · AppArmor in k8s ✅ · seccomp RuntimeDefault ✅ · seccomp Localhost ✅ (Dec 9) | ✅ done |
 | 5 | Monitoring, Logging & Runtime (`latest/` cluster) | strace ✅ · /proc investigation ✅ · immutability ✅ · Falco install ✅ (Dec 10) · Falco custom rule ✅ · audit policy ✅ · audit investigation ✅ (Dec 11) | ✅ done |
-| 6 | Minimize Microservice Vulnerabilities | securityContext · PSS · Secrets · etcd encryption · multi-tenancy · OPA · gVisor · Cilium | ⏳ |
+| 6 | Minimize Microservice Vulnerabilities (`latest/` cluster) | securityContext ✅ (Dec 14) · PSS · Secrets · etcd encryption · multi-tenancy · OPA · gVisor · Cilium | 🔄 |
 
 🎓 **All chapters done.** Next: killercoda CKS scenarios → killer.sh session 1 → fix weak areas → killer.sh session 2 → exam.
 
@@ -2976,6 +2976,61 @@ spec:
       capabilities:
         drop: ["ALL"]
 ```
+
+#### My lab — Topic 6 task 1: securityContext + capabilities (Dec 14)
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: sec-pod
+spec:
+  securityContext:              # pod level
+    runAsUser: 1000
+    runAsGroup: 3000
+    runAsNonRoot: true
+  containers:
+  - name: sec-pod
+    image: busybox
+    command: ["sleep", "3600"]
+    securityContext:            # container level
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop: ["ALL"]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: priv-pod
+spec:                           # NO runAsUser → runs as root
+  containers:
+  - name: priv-pod
+    image: busybox
+    command: ["sleep", "3600"]
+    securityContext:
+      privileged: true
+```
+```bash
+k exec sec-pod -- id                          # uid=1000 gid=3000 groups=3000
+k exec sec-pod -- touch /test                 # Permission denied (not root)
+k exec sec-pod -- grep Cap /proc/1/status
+k exec priv-pod -- grep Cap /proc/1/status
+capsh --decode=a80425fb                       # hex → capability names (apt install libcap2-bin)
+```
+| | sec-pod (drop ALL) | default root container | priv-pod (privileged) |
+|---|---|---|---|
+| `CapBnd` | `0000000000000000` | `00000000a80425fb` (14 caps) | `000001ffffffffff` (all) |
+| `CapEff` | `0000000000000000` | `a80425fb` | `000001ffffffffff` |
+- `CapEff` = active now · `CapPrm` = may activate · `CapBnd` = upper limit for process + children · `CapInh`/`CapAmb` = passed through execve (rarely matters). **Read `CapEff` + `CapBnd`.**
+
+**My mistakes:**
+| Mistake | Lesson |
+|---|---|
+| "priv" pod had `allowPrivilegeEscalation: true` + `drop: []` but no `privileged: true` | Different fields. Privileged = `securityContext.privileged: true` |
+| Both pods `runAsUser: 1000` → both `CapEff: 0` | **Non-root processes get no effective caps** regardless → test caps as root |
+| sec-pod `CapBnd: a80425fb` | = containerd default → drop ALL wasn't applied. With drop ALL → `CapBnd: 0` |
+| Named it `pri-pod` | Task said `priv-pod` → exact names |
+
+**`privileged: true` = almost root on the node:** all capabilities (`CAP_SYS_ADMIN`, `CAP_NET_ADMIN`, `CAP_SYS_MODULE`…) · all host devices in `/dev` (mount the node's disk) · no seccomp, no AppArmor · `/proc`, `/sys` writable → load kernel modules, escape the container. PSS **baseline** already forbids it.
 
 ---
 
