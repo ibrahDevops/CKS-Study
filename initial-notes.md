@@ -4799,6 +4799,51 @@ Fix: tag the image (`nginx:stable-alpine3.24-perl`) + `resources.requests` (cpu 
 
 ## 10. Domain 6 — Monitoring, Logging & Runtime Security
 
+### 10.x Topic 5 review — lessons from my self-test (Dec 14)
+| My answer / gap | Correct |
+|---|---|
+| `ps auxz etcd` for the PID | `ps auxZ` shows **security labels** (AppArmor), not a PID finder → **`pgrep -x etcd`** |
+| `strace pid -f` | `strace -f -cw -p $(pgrep -x etcd)` — `-p` attach, `-f` threads, `-c` summary, `-w` wall time |
+| PID "via image + ps" | `k get pod web -o wide` → on node: `pgrep -x nginx` or `crictl inspect $(crictl ps -q --name web) \| grep '"pid"'` |
+| environ needs `-a` | Works, but one line. One per line: `tr '\0' '\n' < /proc/<PID>/environ`. "Binary" because vars are **NUL-separated** |
+| etcd db via `ls` + grep ✅ | `ls -l /proc/$(pgrep -x etcd)/fd \| grep db` → `grep -a <value> /proc/<PID>/fd/<N>` · fix = **encryption at rest** (EncryptionConfiguration + `--encryption-provider-config`) |
+| `readOnlyRootFiles: true`, forgot paths | **`readOnlyRootFilesystem: true`** in the **container** securityContext · nginx needs emptyDir on `/var/cache/nginx` + `/run` |
+| `1: Operation not permitted` = "blocked by admin" | = a **kernel security layer** (seccomp / AppArmor / missing capability). `30: Read-only file system` = RO root fs |
+| Falco files ✅, "only logs" ✅ | Why `.local`: updates overwrite `falco_rules.yaml`; `.local` loads **last** → wins |
+| Couldn't write Falco rule | see below |
+| Audit order ✅, couldn't write YAML | see below. **First match wins** → specific first, catch-all (no selectors) last |
+| grep `verb: deleted` | The verb is **`delete`** (get/list/watch/create/update/patch/delete) |
+
+```yaml
+# Falco rule (falco_rules.local.yaml) → then: systemctl restart falco-modern-bpf + check log for LOAD_ERR/Invalid
+- rule: Shell in nginx
+  desc: shell started in nginx container
+  condition: spawned_process and container and container.name = nginx and proc.name in (bash, sh)
+  output: time=%evt.time user=%user.name container=%container.name
+  priority: WARNING
+```
+```yaml
+# Audit policy
+apiVersion: audit.k8s.io/v1
+kind: Policy
+omitStages: ["RequestReceived"]
+rules:
+- level: None
+  verbs: ["get", "list", "watch"]
+- level: Metadata
+  resources:
+  - group: ""
+    resources: ["secrets", "configmaps"]
+- level: Request
+```
+```bash
+# Audit investigation
+grep db-pass audit.log | grep '"verb":"delete"' | jq '{who: .user.username, as: .impersonatedUser.username, why: .annotations."authorization.k8s.io/reason"}'
+```
+
+**Score:** 2 correct (Q3, Q5), 4 partial, 2 wrong (Q1, Q6) — weakest review so far. Concepts solid; gap = **writing commands/YAML from memory**.
+**Drill until blind:** `pgrep -x` + `strace -f -cw -p` · `tr '\0' '\n' < /proc/<PID>/environ` · 5-line Falco rule · 3-rule audit policy · jq `{who: .user.username, why: .annotations."authorization.k8s.io/reason"}`. Exam is open-docs → also practise **finding** the audit policy (kubernetes.io "Auditing") and Falco rule examples (falco.org) fast.
+
 ### 10.1 Behavioral Analytics at Host and Container Level
 
 #### Concept
