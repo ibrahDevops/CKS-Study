@@ -56,7 +56,7 @@
 | 3 | Supply Chain Security (`latest/` cluster) | footprint ✅ · kubesec ✅ · KubeLinter ✅ · conftest k8s + Dockerfile ✅ (Dec 5) · Trivy ✅ · SBOM ✅ · registries/digest ✅ · cosign ✅ (Dec 6) · OPA allow-list ✅ (Dec 7) · ImagePolicyWebhook ✅ (Dec 7) | ✅ done |
 | 4 | System Hardening (`latest/` cluster) | services ✅ · ports ✅ · packages/users ✅ · kernel modules ✅ · AppArmor basics ✅ (Dec 8) · aa-genprof ✅ · AppArmor in k8s ✅ · seccomp RuntimeDefault ✅ · seccomp Localhost ✅ (Dec 9) | ✅ done |
 | 5 | Monitoring, Logging & Runtime (`latest/` cluster) | strace ✅ · /proc investigation ✅ · immutability ✅ · Falco install ✅ (Dec 10) · Falco custom rule ✅ · audit policy ✅ · audit investigation ✅ (Dec 11) | ✅ done |
-| 6 | Minimize Microservice Vulnerabilities (`latest/` cluster) | securityContext ✅ · PSS ✅ · Secrets ✅ (Dec 14) · etcd encryption · multi-tenancy · OPA · gVisor · Cilium | 🔄 |
+| 6 | Minimize Microservice Vulnerabilities (`latest/` cluster) | securityContext ✅ · PSS ✅ · Secrets ✅ · etcd encryption ✅ (Dec 14) · multi-tenancy · OPA · gVisor · Cilium | 🔄 |
 
 🎓 **All chapters done.** Next: killercoda CKS scenarios → killer.sh session 1 → fix weak areas → killer.sh session 2 → exam.
 
@@ -2723,6 +2723,43 @@ grep -a 'S3cret!' /var/lib/etcd/member/snap/db                                  
 | root on a node | `/proc/<PID>/environ`, mounted files of pods on that node |
 | access to **etcd** or its **backups** | plain text |
 **Protection:** RBAC least privilege (secrets + pods create/exec) · **encryption at rest** · restrict node access · files instead of env (env leaks to logs/crash dumps/children) · external stores (Vault, cloud KMS).
+
+#### My lab — Topic 6 task 4: etcd encryption at rest — clean run (Dec 14)
+```bash
+cp /etc/kubernetes/manifests/kube-apiserver.yaml ~/apiserver-before-enc.yaml   # backup first
+head -c 32 /dev/urandom | base64                                              # 32-byte key
+```
+`/etc/kubernetes/enc/enc.yaml`:
+```yaml
+apiVersion: apiserver.config.k8s.io/v1
+kind: EncryptionConfiguration
+resources:
+  - resources:
+      - secrets                 # ONLY secrets (configmaps broke my cluster last time)
+    providers:
+      - aescbc:                 # FIRST provider = used for WRITING
+          keys:
+            - name: key1
+              secret: <base64 32-byte key>
+      - identity: {}            # fallback = still READ old plain-text values
+```
+apiserver: `- --encryption-provider-config=/etc/kubernetes/enc/enc.yaml` + volumeMount `/etc/kubernetes/enc` (readOnly) + hostPath `DirectoryOrCreate`.
+
+**Verify with etcdctl, not by grepping the db file:**
+```bash
+k create secret generic enc-test --from-literal=x=encrypted-now
+ETCDCTL_API=3 etcdctl --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key get /registry/secrets/default/enc-test | hexdump -C | head -5
+# |/registry/secret|s/default/enc-te|st.k8s:enc:aescb|c:v1:key1:]i....|   ✅
+k get secrets -A -o json | k replace -f -       # re-write ALL existing secrets → encrypted
+# same etcdctl for db-creds → k8s:enc:aescbc:v1:key1: ✅
+k get secret db-creds -o jsonpath='{.data.pass}' | base64 -d   # API still returns S3cret! (decrypted)
+```
+- `apt install -y etcd-client` if etcdctl is missing.
+- **Grepping `/var/lib/etcd/member/snap/db` is misleading:** my "gibberish" hit was the stored **Pod** that references `db-creds` (`"kind":"Pod"`, `secretKeyRef`), not the secret. And etcd keeps **old revisions** → old plain-text copies stay in the file until compaction. etcdctl shows only the **current** value of one key.
+- Encryption only applies on **write** → existing secrets stay plain text until rewritten (`k replace`).
+
+**Prefix `k8s:enc:aescbc:v1:key1:`** = encrypted by k8s · provider · format version · **key name** (tells the apiserver which key decrypts it → key rotation) · rest = ciphertext.
+> Key is plain text in `enc.yaml` on the master → root there can decrypt everything. Production: **KMS provider** (external key service) instead of aescbc.
 
 ---
 
