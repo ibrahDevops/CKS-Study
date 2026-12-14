@@ -56,7 +56,7 @@
 | 3 | Supply Chain Security (`latest/` cluster) | footprint ✅ · kubesec ✅ · KubeLinter ✅ · conftest k8s + Dockerfile ✅ (Dec 5) · Trivy ✅ · SBOM ✅ · registries/digest ✅ · cosign ✅ (Dec 6) · OPA allow-list ✅ (Dec 7) · ImagePolicyWebhook ✅ (Dec 7) | ✅ done |
 | 4 | System Hardening (`latest/` cluster) | services ✅ · ports ✅ · packages/users ✅ · kernel modules ✅ · AppArmor basics ✅ (Dec 8) · aa-genprof ✅ · AppArmor in k8s ✅ · seccomp RuntimeDefault ✅ · seccomp Localhost ✅ (Dec 9) | ✅ done |
 | 5 | Monitoring, Logging & Runtime (`latest/` cluster) | strace ✅ · /proc investigation ✅ · immutability ✅ · Falco install ✅ (Dec 10) · Falco custom rule ✅ · audit policy ✅ · audit investigation ✅ (Dec 11) | ✅ done |
-| 6 | Minimize Microservice Vulnerabilities (`latest/` cluster) | securityContext ✅ · PSS ✅ (Dec 14) · Secrets · etcd encryption · multi-tenancy · OPA · gVisor · Cilium | 🔄 |
+| 6 | Minimize Microservice Vulnerabilities (`latest/` cluster) | securityContext ✅ · PSS ✅ · Secrets ✅ (Dec 14) · etcd encryption · multi-tenancy · OPA · gVisor · Cilium | 🔄 |
 
 🎓 **All chapters done.** Next: killercoda CKS scenarios → killer.sh session 1 → fix weak areas → killer.sh session 2 → exam.
 
@@ -2677,6 +2677,52 @@ providers:
 - How Secrets are stored (encrypted)
 
 *"How secret are your most secret secrets?"*
+
+#### My lab — Topic 6 task 3: Secrets as env + files (Dec 14)
+```bash
+k create secret generic db-creds --from-literal=user=admin --from-literal=pass='S3cret!'   # SINGLE quotes: ! = bash history expansion
+```
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: secret-pod
+spec:
+  volumes:
+  - name: secret-volume
+    secret:
+      secretName: db-creds
+  containers:
+  - name: secret-pod
+    image: busybox
+    command: ["sleep", "3600"]
+    volumeMounts:
+    - name: secret-volume
+      mountPath: /etc/creds
+      readOnly: true
+    env:
+    - name: DB_PASS
+      valueFrom:
+        secretKeyRef:
+          name: db-creds
+          key: pass
+```
+```bash
+k exec secret-pod -- sh -c 'echo $DB_PASS; cat /etc/creds/user; ls -l /etc/creds'   # single quotes → $ expands INSIDE the pod
+k get secret db-creds -o jsonpath='{.data.pass}' | base64 -d                          # decode from the API
+grep -a 'S3cret!' /var/lib/etcd/member/snap/db                                        # passS3cret! ×2 → plain text in etcd
+```
+- 2 hits in etcd = old **revisions** kept until compaction.
+- I named the pod `pod` instead of `secret-pod` (3rd naming slip!) → copy names from the task.
+
+**Base64 = encoding, not encryption.** Who can read a Secret:
+| Who | How |
+|---|---|
+| `get`/`list` on secrets in the ns | `k get secret -o yaml` (**RBAC**) |
+| anyone who can **create pods** in the ns | mount any secret of that ns into their own pod — often forgotten |
+| root on a node | `/proc/<PID>/environ`, mounted files of pods on that node |
+| access to **etcd** or its **backups** | plain text |
+**Protection:** RBAC least privilege (secrets + pods create/exec) · **encryption at rest** · restrict node access · files instead of env (env leaks to logs/crash dumps/children) · external stores (Vault, cloud KMS).
 
 ---
 
