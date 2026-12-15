@@ -56,7 +56,7 @@
 | 3 | Supply Chain Security (`latest/` cluster) | footprint ✅ · kubesec ✅ · KubeLinter ✅ · conftest k8s + Dockerfile ✅ (Dec 5) · Trivy ✅ · SBOM ✅ · registries/digest ✅ · cosign ✅ (Dec 6) · OPA allow-list ✅ (Dec 7) · ImagePolicyWebhook ✅ (Dec 7) | ✅ done |
 | 4 | System Hardening (`latest/` cluster) | services ✅ · ports ✅ · packages/users ✅ · kernel modules ✅ · AppArmor basics ✅ (Dec 8) · aa-genprof ✅ · AppArmor in k8s ✅ · seccomp RuntimeDefault ✅ · seccomp Localhost ✅ (Dec 9) | ✅ done |
 | 5 | Monitoring, Logging & Runtime (`latest/` cluster) | strace ✅ · /proc investigation ✅ · immutability ✅ · Falco install ✅ (Dec 10) · Falco custom rule ✅ · audit policy ✅ · audit investigation ✅ (Dec 11) | ✅ done |
-| 6 | Minimize Microservice Vulnerabilities (`latest/` cluster) | securityContext ✅ · PSS ✅ · Secrets ✅ · etcd encryption ✅ (Dec 14) · multi-tenancy · OPA · gVisor · Cilium | 🔄 |
+| 6 | Minimize Microservice Vulnerabilities (`latest/` cluster) | securityContext ✅ · PSS ✅ · Secrets ✅ · etcd encryption ✅ (Dec 14) · multi-tenancy ✅ (Dec 15) · OPA · gVisor · Cilium | 🔄 |
 
 🎓 **All chapters done.** Next: killercoda CKS scenarios → killer.sh session 1 → fix weak areas → killer.sh session 2 → exam.
 
@@ -3595,6 +3595,70 @@ spec:
 k taint node cks-worker tenant=a:NoSchedule-       # cleanup (single-worker lab!)
 ```
 > Why the special prefix: a compromised kubelet could label *its own* node `tenant=a` and attract tenant-a workloads; with `node-restriction.kubernetes.io/` it can't.
+
+#### My lab — Topic 6 task 5: isolated tenant `tenant-a` (Dec 15)
+Five building blocks = one isolation story: **namespace + PSS** (what pods may do) · **ResourceQuota** (how much in total) · **LimitRange** (defaults per container) · **NetworkPolicy** (who may talk to them) · **RBAC** (who may manage them).
+```bash
+k create ns tenant-a
+k label ns tenant-a pod-security.kubernetes.io/enforce=restricted
+```
+```yaml
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: tenant-a-quota
+  namespace: tenant-a
+spec:
+  hard:
+    pods: "5"
+    requests.cpu: "1"        # = "cpu: 1" (short form) → sum of CPU requests
+    requests.memory: 1Gi     # = "memory: 1Gi"
+    limits.cpu: "2"          # sum of CPU limits (only if asked)
+    limits.memory: 2Gi
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: tenant-a-limits
+  namespace: tenant-a
+spec:
+  limits:
+  - type: Container
+    default:                 # default LIMITS
+      cpu: 200m
+      memory: 256Mi
+    defaultRequest:          # default REQUESTS
+      cpu: 100m
+      memory: 128Mi
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: deny-other-ns
+  namespace: tenant-a
+spec:
+  podSelector: {}            # applies to all pods in tenant-a
+  policyTypes: [Ingress]
+  ingress:
+  - from:
+    - podSelector: {}        # inside from, WITHOUT namespaceSelector = all pods of THIS namespace
+```
+| Quota key | Same as | Caps |
+|---|---|---|
+| `cpu` / `memory` | `requests.cpu` / `requests.memory` | total **requested** (guaranteed) |
+| `limits.cpu` / `limits.memory` | — | total **limits** (burst max) |
+| `pods` | — | number of pods |
+> Trap: once a quota caps cpu/memory, **every pod must set requests/limits** or it's rejected (`must specify requests.cpu`) → a LimitRange fills defaults. Quota + LimitRange go together. Usage: `k -n tenant-a describe quota tenant-a-quota`.
+
+```bash
+k create rolebinding alice --clusterrole=admin --user=alice -n tenant-a   # built-in ClusterRole + RoleBinding = admin only in this ns
+k auth can-i create pods -n tenant-a --as alice     # yes
+k auth can-i get pods -n default --as alice         # no
+k apply -f pod6.yaml -n tenant-a
+# Error ... exceeded quota: tenant-a-quota, requested: pods=1, used: pods=5, limited: pods=5
+```
+**NetworkPolicy — my version worked but had a hole:** I used `namespaceSelector: matchLabels: ns: tenant-a` with a **custom** label I added. Anyone allowed to label namespaces can put `ns: tenant-a` on *their* namespace and get in. Use `podSelector: {}` (same ns), or the **immutable automatic** label `kubernetes.io/metadata.name: tenant-a`.
+Test from outside (must time out): `k -n tenant-a exec busybox1 -- sh -c 'nc -lk -p 8080 -e echo hi &'` → `k run test --rm -it --image=busybox -- wget -qO- -T 3 <pod-IP>:8080`
 
 ---
 
