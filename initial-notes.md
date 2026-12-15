@@ -56,7 +56,7 @@
 | 3 | Supply Chain Security (`latest/` cluster) | footprint ✅ · kubesec ✅ · KubeLinter ✅ · conftest k8s + Dockerfile ✅ (Dec 5) · Trivy ✅ · SBOM ✅ · registries/digest ✅ · cosign ✅ (Dec 6) · OPA allow-list ✅ (Dec 7) · ImagePolicyWebhook ✅ (Dec 7) | ✅ done |
 | 4 | System Hardening (`latest/` cluster) | services ✅ · ports ✅ · packages/users ✅ · kernel modules ✅ · AppArmor basics ✅ (Dec 8) · aa-genprof ✅ · AppArmor in k8s ✅ · seccomp RuntimeDefault ✅ · seccomp Localhost ✅ (Dec 9) | ✅ done |
 | 5 | Monitoring, Logging & Runtime (`latest/` cluster) | strace ✅ · /proc investigation ✅ · immutability ✅ · Falco install ✅ (Dec 10) · Falco custom rule ✅ · audit policy ✅ · audit investigation ✅ (Dec 11) | ✅ done |
-| 6 | Minimize Microservice Vulnerabilities (`latest/` cluster) | securityContext ✅ · PSS ✅ · Secrets ✅ · etcd encryption ✅ (Dec 14) · multi-tenancy ✅ · OPA required labels ✅ (Dec 15) · gVisor · Cilium | 🔄 |
+| 6 | Minimize Microservice Vulnerabilities (`latest/` cluster) | securityContext ✅ · PSS ✅ · Secrets ✅ · etcd encryption ✅ (Dec 14) · multi-tenancy ✅ · OPA required labels ✅ · gVisor ✅ (Dec 15) · Cilium | 🔄 |
 
 🎓 **All chapters done.** Next: killercoda CKS scenarios → killer.sh session 1 → fix weak areas → killer.sh session 2 → exam.
 
@@ -2922,6 +2922,54 @@ Install and troubleshooting on my cluster (old runsc, cgroups v2, `hash -r`) →
 - k8s runtimes (CRI, RuntimeClass)
 
 *"crictl rmp the-end"* 😄
+
+#### My lab — Topic 6 task 7: gVisor / RuntimeClass, clean run (Dec 15)
+**Same trap again:** `OCI runtime create failed: creating container: cgroups V2 is not yet supported. Enable cgroups V1 and retry` → **old runsc (2021)** in `/usr/local/bin`. Ubuntu 24.04 = cgroups v2 only → replace runsc, don't switch the kernel to v1:
+```bash
+which -a runsc containerd-shim-runsc-v1; runsc --version          # old copies in /usr/local/bin
+rm -f /usr/local/bin/runsc /usr/local/bin/containerd-shim-runsc-v1
+curl -fsSL https://gvisor.dev/archive.key | gpg --dearmor -o /usr/share/keyrings/gvisor-archive-keyring.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/gvisor-archive-keyring.gpg] https://storage.googleapis.com/gvisor/releases release main" > /etc/apt/sources.list.d/gvisor.list
+apt-get update && apt-get install -y runsc
+hash -r; which -a runsc; runsc --version                           # /usr/bin only, current release
+systemctl restart containerd
+```
+containerd needs the handler in `/etc/containerd/config.toml` (`[...containerd.runtimes.runsc]` with `runtime_type = "io.containerd.runsc.v1"`).
+```yaml
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: gvisor
+handler: runsc              # must match the containerd runtime name
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: sandboxed
+spec:
+  nodeName: cks-worker      # runsc installed only there
+  runtimeClassName: gvisor
+  containers:
+  - name: sandboxed
+    image: nginx
+```
+```bash
+k exec sandboxed -- uname -r      # 4.19.0-gvisor
+uname -r                          # (worker) 7.0.0-1021-aws
+k exec sandboxed -- dmesg         # Starting gVisor... Checking naughty and nice process list... Reticulating splines... Ready!
+```
+- **`uname -r` = kernel release** answering the syscalls. Normal container = **no own kernel**, shares the host's (would show `7.0.0-1021-aws`). gVisor: syscalls go to the **Sentry** (user-space kernel in Go, pretends to be 4.19); only gVisor talks to the real kernel via a small filtered set.
+- `dmesg` = gVisor's joke boot log (a real kernel shows hardware/driver messages).
+
+**Protects against:** kernel exploits / container escapes (Dirty Pipe, Dirty COW…) → attacker only reaches gVisor's kernel; needs a 2nd bug to get out → host-kernel **attack surface** shrinks.
+**Costs (my answer "nothing" was wrong):**
+| Cost | Why |
+|---|---|
+| Performance | every syscall handled in user space → syscall/IO/network-heavy apps slower |
+| Compatibility | not all syscalls / `/proc` features → some apps (DBs, eBPF tools) don't run |
+| Memory | own Sentry process per pod |
+| Features | GPU, hostNetwork, some volumes limited |
+→ use **selectively** for **untrusted** workloads (user code, multi-tenant, CI runners). Alternative: **Kata Containers** = lightweight VM per pod (stronger, even more costly).
 
 ---
 
