@@ -56,7 +56,7 @@
 | 3 | Supply Chain Security (`latest/` cluster) | footprint ✅ · kubesec ✅ · KubeLinter ✅ · conftest k8s + Dockerfile ✅ (Dec 5) · Trivy ✅ · SBOM ✅ · registries/digest ✅ · cosign ✅ (Dec 6) · OPA allow-list ✅ (Dec 7) · ImagePolicyWebhook ✅ (Dec 7) | ✅ done |
 | 4 | System Hardening (`latest/` cluster) | services ✅ · ports ✅ · packages/users ✅ · kernel modules ✅ · AppArmor basics ✅ (Dec 8) · aa-genprof ✅ · AppArmor in k8s ✅ · seccomp RuntimeDefault ✅ · seccomp Localhost ✅ (Dec 9) | ✅ done |
 | 5 | Monitoring, Logging & Runtime (`latest/` cluster) | strace ✅ · /proc investigation ✅ · immutability ✅ · Falco install ✅ (Dec 10) · Falco custom rule ✅ · audit policy ✅ · audit investigation ✅ (Dec 11) | ✅ done |
-| 6 | Minimize Microservice Vulnerabilities (`latest/` cluster) | securityContext ✅ · PSS ✅ · Secrets ✅ · etcd encryption ✅ (Dec 14) · multi-tenancy ✅ (Dec 15) · OPA · gVisor · Cilium | 🔄 |
+| 6 | Minimize Microservice Vulnerabilities (`latest/` cluster) | securityContext ✅ · PSS ✅ · Secrets ✅ · etcd encryption ✅ (Dec 14) · multi-tenancy ✅ · OPA required labels ✅ (Dec 15) · gVisor · Cilium | 🔄 |
 
 🎓 **All chapters done.** Next: killercoda CKS scenarios → killer.sh session 1 → fix weak areas → killer.sh session 2 → exam.
 
@@ -3352,6 +3352,67 @@ INPUT `{"message": "world"}` → OUTPUT `{"hello": true}`. Change the input to `
 - Created templates and constraints
 - Rego
 
+#### My lab — Topic 6 task 6: Gatekeeper required labels (Dec 15)
+ConstraintTemplate (from the Gatekeeper docs "required labels" example — find & adapt = exam skill):
+```yaml
+apiVersion: templates.gatekeeper.sh/v1beta1
+kind: ConstraintTemplate
+metadata:
+  name: k8srequiredlabels
+spec:
+  crd:
+    spec:
+      names:
+        kind: K8sRequiredLabels
+      validation:
+        openAPIV3Schema:          # schema for the constraint's `parameters`
+          type: object
+          properties:
+            labels:
+              type: array
+              items:
+                type: string      # (I wrote `items: string` — Gatekeeper accepted it, but use the correct form)
+  targets:
+    - target: admission.k8s.gatekeeper.sh
+      rego: |
+        package k8srequiredlabels
+
+        violation[{"msg": msg, "details": {"missing_labels": missing}}] {
+          provided := {label | input.review.object.metadata.labels[label]}
+          required := {label | label := input.parameters.labels[_]}
+          missing := required - provided          # set difference
+          count(missing) > 0
+          msg := sprintf("you must provide labels: %v", [missing])
+        }
+---
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: K8sRequiredLabels
+metadata:
+  name: ns-must-have-owner
+spec:
+  match:
+    kinds:
+      - apiGroups: [""]
+        kinds: ["Namespace"]
+  parameters:
+    labels: ["owner"]
+```
+```bash
+k apply -f template.yaml
+k get constrainttemplate k8srequiredlabels -o jsonpath='{.status.created}'   # true → THEN apply the constraint
+k apply -f constraint.yaml        # before created=true → no matches for kind "K8sRequiredLabels"
+k create ns test1
+# Error ... admission webhook "validation.gatekeeper.sh" denied the request: [ns-must-have-owner] you must provide labels: {"owner"}
+k apply -f ns.yaml                # with metadata.labels.owner → created
+k describe k8srequiredlabels ns-must-have-owner | grep -A30 "Violations"
+# Total Violations: 7 → default, gatekeeper-system, kube-node-lease, kube-public, kube-system, team-blue, tenant-a
+k get k8srequiredlabels ns-must-have-owner -o jsonpath='{.status.totalViolations}'
+```
+- **Audit** (≈ every 60 s) reports **existing** objects that violate; admission only blocks **new** ones (same as PSA).
+- `strict decoding error: unknown field "metadata.label"` → typo, it's `labels` (plural). Strict decoding = how you spot misspelled fields.
+- kube-system / gatekeeper-system in the violation list → for **pod** constraints that would block system pods on restart → `excludedNamespaces`.
+- Naming slip again: first wrote `ns-must-have-hr` instead of `ns-must-have-owner`.
+
 
 ### 8.6 Pod Security Standards (PSS) & Pod Security Admission — deep dive
 *Curriculum gap section (not in the video). Replaces PSP (removed 1.25).*
@@ -6133,6 +6194,8 @@ Quick lookup: **error message → section**. Every entry comes from my own lab.
 | Falco `LOAD_ERR_COMPILE_CONDITION ... unexpected token after 'apt'` | Condition needs fields: `proc.name in (a, b)` | 10.1 |
 | Falco `hot restart failure` then no alert from fixed rule | Old rules kept → `systemctl restart` + check startup log | 10.1 |
 | jq `syntax error, unexpected FIELD, expecting '}'` | Nested field in short form → `name: .a.b` | 10.3 |
+| `strict decoding error: unknown field "metadata.label"` | Misspelled field (here `labels`) | 8.5 |
+| `no matches for kind "K8sRequiredLabels"` | Constraint applied before the template's CRD exists → wait for `.status.created=true` | 8.5 |
 | `modprobe: FATAL: Module sctp is in use` | Use count > 0 → block in `/etc/modprobe.d/` + reboot | 7.2 |
 | `ImagePolicyWebhook ... unable to read client-cert ... no such file` | Log older than the cert files (kubelet back-off) or missing volumeMount; check timestamps / `grep admission` in manifest | 9.4 |
 | `failing open validation.gatekeeper.sh ... context deadline exceeded` at apiserver start | Gatekeeper webhook not reachable yet during startup; harmless (`failurePolicy: Ignore`) | 9.4 |
