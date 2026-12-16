@@ -56,7 +56,7 @@
 | 3 | Supply Chain Security (`latest/` cluster) | footprint ✅ · kubesec ✅ · KubeLinter ✅ · conftest k8s + Dockerfile ✅ (Dec 5) · Trivy ✅ · SBOM ✅ · registries/digest ✅ · cosign ✅ (Dec 6) · OPA allow-list ✅ (Dec 7) · ImagePolicyWebhook ✅ (Dec 7) | ✅ done |
 | 4 | System Hardening (`latest/` cluster) | services ✅ · ports ✅ · packages/users ✅ · kernel modules ✅ · AppArmor basics ✅ (Dec 8) · aa-genprof ✅ · AppArmor in k8s ✅ · seccomp RuntimeDefault ✅ · seccomp Localhost ✅ (Dec 9) | ✅ done |
 | 5 | Monitoring, Logging & Runtime (`latest/` cluster) | strace ✅ · /proc investigation ✅ · immutability ✅ · Falco install ✅ (Dec 10) · Falco custom rule ✅ · audit policy ✅ · audit investigation ✅ (Dec 11) | ✅ done |
-| 6 | Minimize Microservice Vulnerabilities (`latest/` cluster) | securityContext ✅ · PSS ✅ · Secrets ✅ · etcd encryption ✅ (Dec 14) · multi-tenancy ✅ · OPA required labels ✅ · gVisor ✅ (Dec 15) · Cilium | 🔄 |
+| 6 | Minimize Microservice Vulnerabilities (`latest/` cluster) | securityContext ✅ · PSS ✅ · Secrets ✅ · etcd encryption ✅ (Dec 14) · multi-tenancy ✅ · OPA required labels ✅ · gVisor ✅ (Dec 15) · Cilium WireGuard ✅ (Dec 16) | ✅ done |
 
 🎓 **All chapters done.** Next: killercoda CKS scenarios → killer.sh session 1 → fix weak areas → killer.sh session 2 → exam.
 
@@ -3854,6 +3854,58 @@ spec:
 ```
 Remember from 8.4: sidecar/init container needs `NET_ADMIN` to set iptables redirect rules.
 
+#### My lab — Topic 6 task 8: Cilium WireGuard encryption (Dec 16)
+**Cluster with Cilium instead of Weave:** edited the killer.sh `install_master.sh` → replaced the `### CNI` block (worker script unchanged; the Cilium DaemonSet lands on the worker after join):
+```bash
+CILIUM_CLI_VERSION=$(curl -s https://raw.githubusercontent.com/cilium/cilium-cli/main/stable.txt)
+curl -L --fail --remote-name-all https://github.com/cilium/cilium-cli/releases/download/${CILIUM_CLI_VERSION}/cilium-linux-${PLATFORM}.tar.gz
+tar xzf cilium-linux-${PLATFORM}.tar.gz -C /usr/local/bin
+cilium install --set ipam.mode=kubernetes --set operator.replicas=1
+cilium status --wait
+kubectl -n kube-system delete pods -l k8s-app=kube-dns --force --grace-period 0
+```
+- `ipam.mode=kubernetes` → pod IPs from kubeadm's `--pod-network-cidr 192.168.0.0/16` (Cilium's default pool `10.0.0.0/8` overlaps the service range `10.96.0.0/12`).
+- `operator.replicas=1` → default 2 with anti-affinity; with only the master the 2nd is Pending and `status --wait` hangs.
+- (The killer.sh script also **removes AppArmor** — explains some Topic 4 surprises.)
+
+**Enable encryption:**
+```bash
+k -n kube-system exec ds/cilium -- cilium-dbg status | grep Encryption    # Encryption: Disabled
+cilium upgrade --reuse-values --set encryption.enabled=true --set encryption.type=wireguard
+k -n kube-system get cm cilium-config -o yaml | grep -iE "enable-wireguard|encrypt"   # enable-wireguard: "true"
+k -n kube-system rollout restart ds/cilium && k -n kube-system rollout status ds/cilium
+k -n kube-system exec ds/cilium -- cilium-dbg status | grep Encryption
+# Encryption: Wireguard [NodeEncryption: Disabled, cilium_wg0 (Pubkey: ..., Port: 51871, Peers: 1)]
+```
+**My mistake:** `cilium upgrade --set Encryption=true` / `Encryption=enable` → nothing changed. Helm values are **case-sensitive and nested**; an unknown key is silently ignored → `encryption.enabled=true` + `encryption.type=wireguard`. Check the ConfigMap before restarting. Only the `cilium` DaemonSet needs a restart (not envoy/operator).
+
+**Prove it:**
+```bash
+k run p1 --image=nginx --overrides='{"spec":{"nodeName":"cks-master"}}'
+k run p2 --image=busybox --overrides='{"spec":{"nodeName":"cks-worker"}}' -- sleep 3600
+k exec p2 -- wget -qO- <p1-IP>                   # cross-node traffic works
+ip -d link show cilium_wg0                        # (worker) ... wireguard ...
+ip route show default | awk '{print $5}'          # main interface → enX0 here (not ens5!)
+tcpdump -ni $(ip route show default | awk '{print $5}') udp port 51871 -c 5
+# IP 172.31.1.203.51871 > 172.31.2.193.51871: UDP, length 144   ← only WireGuard UDP between node IPs, no HTTP visible
+```
+**tcpdump:**
+| Part | Meaning |
+|---|---|
+| `-n` | numeric IPs/ports, no name resolution |
+| `-i enX0` | interface to listen on (`-i any` = all) |
+| `udp port 51871` | filter (`tcp port 80`, `host 1.2.3.4`, `port 53`…) |
+| `-c 5` | stop after 5 packets (else Ctrl+C) |
+| `-A` | print packet content as text (plain HTTP readable, WireGuard gibberish) |
+Line: `time IP src.port > dst.port: protocol, length`. Without encryption pod traffic would be VXLAN on **UDP 8472** (`-A port 8472` → readable HTTP inside).
+
+**What's encrypted?**
+- ✅ pod-to-pod traffic **between nodes** (via `cilium_wg0`) → sniffing the network between nodes shows only UDP 51871 gibberish.
+- ❌ pods on the **same node** (never leaves the node) · node-to-node host traffic (`NodeEncryption: Disabled`) · inside the node it's plain → root there can sniff.
+- **No identity:** WireGuard authenticates **nodes**, not apps. **Istio mTLS** = a certificate per **workload** → "only A may call B" policies. Cilium encrypts the road; Istio verifies who's driving.
+
+**Calico vs Cilium:** both CNIs (pod IPs, routing, standard NetworkPolicy). Calico = iptables/BGP (eBPF optional), WireGuard; Cilium = eBPF-native, L7 policies (`CiliumNetworkPolicy`), Hubble, WireGuard/IPsec. CKS curriculum names **Cilium** for pod-to-pod encryption. (CKA lab used Calico.)
+
 ---
 
 ### 8.x etcd Encryption at Rest — Lab Incident & Recovery (from my lab, Nov 2026)
@@ -6244,6 +6296,8 @@ Quick lookup: **error message → section**. Every entry comes from my own lab.
 | jq `syntax error, unexpected FIELD, expecting '}'` | Nested field in short form → `name: .a.b` | 10.3 |
 | `strict decoding error: unknown field "metadata.label"` | Misspelled field (here `labels`) | 8.5 |
 | `no matches for kind "K8sRequiredLabels"` | Constraint applied before the template's CRD exists → wait for `.status.created=true` | 8.5 |
+| `cilium upgrade --set Encryption=true` → still `Encryption: Disabled` | Helm values case-sensitive/nested → `encryption.enabled=true` + `encryption.type=wireguard`, restart ds/cilium | 8.8 |
+| `tcpdump: ens5: No such device exists` | Interface name differs → `ip route show default \| awk '{print $5}'` | 8.8 |
 | `modprobe: FATAL: Module sctp is in use` | Use count > 0 → block in `/etc/modprobe.d/` + reboot | 7.2 |
 | `ImagePolicyWebhook ... unable to read client-cert ... no such file` | Log older than the cert files (kubelet back-off) or missing volumeMount; check timestamps / `grep admission` in manifest | 9.4 |
 | `failing open validation.gatekeeper.sh ... context deadline exceeded` at apiserver start | Gatekeeper webhook not reachable yet during startup; harmless (`failurePolicy: Ignore`) | 9.4 |
