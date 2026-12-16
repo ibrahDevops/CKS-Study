@@ -2473,6 +2473,74 @@ lsmod | grep sctp; modprobe sctp; echo "exit code: $?"
 ## 8. Domain 4 — Minimize Microservice Vulnerabilities
 *Sections 8.6–8.8 are curriculum gap sections written from current docs (not in the video).*
 
+### 8.0 Topic 6 review — lessons from my self-test (Dec 16)
+| My answer / gap | Correct |
+|---|---|
+| `runAsNonRoot: false`, `readOnlyFileSystem`, `priviledged: false` | `runAsNonRoot: true` · **`readOnlyRootFilesystem: true`** · **`allowPrivilegeEscalation: false`** (privileged false is default) · `capabilities.drop: ["ALL"]` |
+| CapEff/CapBnd "show if privileged" | `CapEff` = caps **active now** · `CapBnd` = **maximum** possible |
+| Both `CapEff: 0` "because no privileged: true" | Because **both ran as uid 1000** → non-root gets no effective caps |
+| `pod.security/kubernetes.io/enforce=restricted` · `enforce=warn` | Key prefix **`pod-security.kubernetes.io/`**, mode in the KEY: `.../enforce=baseline` (prod) · `.../warn=restricted` (dev). Existing pods not killed ✅ |
+| env via `envFrom.secretRef ... value: token` | `envFrom` = ALL keys · one key = `env[].valueFrom.secretKeyRef: {name: api-key, key: token}` + `volumes[].secret.secretName` + `volumeMounts` |
+| Who reads secrets: "root via etcd" | Also anyone who can **create pods** in the ns (mount it) · root on nodes running such pods · etcd **backups** |
+| `k get secrets -A \| k replace -f` | **`k get secrets -A -o json \| k replace -f -`** |
+| "check in etcd" | `etcdctl get /registry/secrets/<ns>/<name> \| hexdump -C \| head` → `k8s:enc:aescbc:v1:key1:` |
+| Quota "can't write"; "pods without requests = don't use hard" | ResourceQuota `hard: {pods: "10", requests.cpu: "2"}` + **LimitRange `defaultRequest`** (quota on cpu → pods without requests are **rejected**) |
+| rolebinding with `--clusterrole=admin` ✅ | — |
+| Template ready "describe it" | `k get constrainttemplate <n> -o jsonpath='{.status.created}'` → `true` (Gatekeeper answers ✅) |
+| RuntimeClass "can't write", protection missing | `apiVersion: node.k8s.io/v1, kind: RuntimeClass, handler: runsc` · protects vs **kernel exploits / container escapes** · cost ✅ |
+| `--set encryption.enable=true` | **`encryption.enabled=true`** (`enable` silently ignored!) + `rollout restart ds/cilium` |
+| Not encrypted: "service to service" | Services are pods → cross-node **is** encrypted. Missing is **identity** (nodes authenticated, not apps — that's Istio mTLS) |
+
+```yaml
+# securityContext (container)
+securityContext:
+  runAsNonRoot: true
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop: ["ALL"]
+---
+# Secret as files + one key as env
+spec:
+  volumes:
+  - name: api
+    secret:
+      secretName: api-key
+  containers:
+  - name: app
+    image: nginx
+    volumeMounts:
+    - name: api
+      mountPath: /etc/api
+      readOnly: true
+    env:
+    - name: TOKEN
+      valueFrom:
+        secretKeyRef:
+          name: api-key
+          key: token
+---
+apiVersion: apiserver.config.k8s.io/v1
+kind: EncryptionConfiguration
+resources:
+- resources: ["secrets"]
+  providers:
+  - aescbc:
+      keys:
+      - name: key1
+        secret: <base64 32 bytes>
+  - identity: {}
+---
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: gvisor
+handler: runsc
+```
+
+**Score:** 1 correct (Q6), 5 partial, 2 wrong (Q1, Q3). Second review in a row where **writing YAML from memory** is the gap.
+**Fix (open-docs exam):** know the docs page per object — securityContext → "Configure a Security Context for a Pod" · Secrets → "Secrets" / "Distribute Credentials Securely Using Secrets" · encryption → "Encrypting Confidential Data at Rest" · quota → "Resource Quotas" · LimitRange → "Limit Ranges" · RuntimeClass → "Runtime Class" · PSS labels → "Enforce Pod Security Standards with Namespace Labels". **Copy, then adapt** — don't type from scratch. Drill under time pressure with killer.sh.
+
 ### 8.1 Manage Kubernetes Secrets
 
 #### Concept
