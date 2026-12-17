@@ -338,7 +338,33 @@ kube-bench run --targets master --check 1.2.18      # single check (binary)
 | 1.2.19–22 audit flags | see 6.4 |
 | 1.2.6 kubelet-certificate-authority | Skipped on purpose: kubelet serving cert is self-signed → enabling breaks `logs/exec`. Proper fix: kubelet `serverTLSBootstrap: true` + approve CSRs |
 
-Other favourites: `--authorization-mode=Node,RBAC` (never `AlwaysAllow`) · scheduler/controller-manager `--bind-address=127.0.0.1` · kubelet `/var/lib/kubelet/config.yaml`: `authentication.anonymous.enabled: false`, `authorization.mode: Webhook` → `systemctl restart kubelet` · manifests/kubeconfigs `chmod 600`, `root:root`.
+**The 4 most common other FAILs** (know by heart)
+
+| Fix | Where | Closes |
+|---|---|---|
+| `--authorization-mode=Node,RBAC` (never `AlwaysAllow`) | apiserver manifest | everyone being admin (AlwaysAllow = RBAC off) |
+| `--bind-address=127.0.0.1` | scheduler (10259) + controller-manager (10257) manifests | component ports reachable from the network |
+| kubelet `anonymous.enabled: false` + `authorization.mode: Webhook` | `/var/lib/kubelet/config.yaml` on **every** node | anyone reaching port **10250** could `exec` into pods / read logs without credentials |
+| `chmod 600` + `chown root:root` | `/etc/kubernetes/manifests/*.yaml`, `/etc/kubernetes/*.conf` | reading admin.conf (= cluster-admin) or editing the control plane from the node |
+
+- `Node` authorizer = a kubelet may only read things for pods on its **own** node · `RBAC` = your Roles/Bindings.
+- Kubelet `Webhook` = the kubelet asks the apiserver (RBAC) whether the caller is allowed. It's a **file**, not a static pod → `systemctl restart kubelet`.
+```yaml
+# /var/lib/kubelet/config.yaml
+authentication:
+  anonymous:
+    enabled: false
+authorization:
+  mode: Webhook
+```
+```bash
+grep authorization-mode /etc/kubernetes/manifests/kube-apiserver.yaml        # Node,RBAC
+ss -tlnp | grep -E "10257|10259"                                              # 127.0.0.1:…, not * or 0.0.0.0
+grep -A6 -E "anonymous|authorization" /var/lib/kubelet/config.yaml && systemctl restart kubelet
+curl -sk https://<node-ip>:10250/pods                                         # from another node → Unauthorized (401)
+ls -l /etc/kubernetes/manifests/ /etc/kubernetes/*.conf                       # -rw------- root root
+chmod 600 /etc/kubernetes/manifests/*.yaml /etc/kubernetes/*.conf && chown root:root /etc/kubernetes/manifests/*.yaml /etc/kubernetes/*.conf
+```
 
 ```bash
 # add a flag to all three components
