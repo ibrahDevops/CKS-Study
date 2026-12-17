@@ -164,7 +164,8 @@ ingress:
 
 **Verify**
 ```bash
-k describe netpol <name> -n <ns>         # shows parsed selectors — check AND/OR
+k describe netpol <name> -n <ns>         # quick overview (rules separated by ----------)
+k get netpol <name> -n <ns> -o yaml | grep -A12 "from:"   # AND vs OR: same "-" element = AND, own "-" each = OR
 k get pod --show-labels -n <ns>; k get ns --show-labels
 k exec <pod> -- curl -m2 <svc>.<ns>
 ```
@@ -220,6 +221,50 @@ curl -kv https://secure-ingress.com:<https-nodeport>/service1 --resolve secure-i
 | HTTP request → 308 | Normal once `tls:` is set (redirect to HTTPS) |
 
 > ingress-nginx was retired in March 2026 (fine for labs; Gateway API is the successor).
+
+#### 1.2b Gateway API TLS (backup)
+The CKS curriculum names **Ingress with TLS**; Gateway API is a CKA objective. Know this in case a task uses it. The cert goes on the **Gateway listener**, not on the route.
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: secure-gw
+spec:
+  gatewayClassName: nginx            # k get gatewayclass
+  listeners:
+  - name: https
+    protocol: HTTPS
+    port: 443
+    hostname: secure.example.com
+    tls:
+      mode: Terminate
+      certificateRefs:
+      - kind: Secret
+        name: secure-tls              # same kubernetes.io/tls secret as for Ingress
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: app
+spec:
+  parentRefs:
+  - name: secure-gw
+  hostnames: ["secure.example.com"]
+  rules:
+  - backendRefs:
+    - name: service1
+      port: 80
+```
+```bash
+k get gateway secure-gw              # PROGRAMMED = True
+k describe gateway secure-gw         # listener conditions (e.g. invalid certificate ref)
+curl -kv https://secure.example.com:<port> --resolve secure.example.com:<port>:<ip>
+```
+| | Ingress | Gateway API |
+|---|---|---|
+| Where the cert goes | `spec.tls[].secretName` | Gateway `listeners[].tls.certificateRefs` |
+| Routing rules | same object | separate `HTTPRoute` (attached via `parentRefs`) |
+| Secret in another namespace | not possible | needs a `ReferenceGrant` in the secret's namespace |
 
 ---
 
