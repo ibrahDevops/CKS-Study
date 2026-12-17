@@ -385,9 +385,12 @@ grep -n profiling /etc/kubernetes/manifests/*.yaml && watch crictl ps
 kubectl version                                         # match the exact version
 curl -LO https://dl.k8s.io/release/v1.37.1/bin/linux/amd64/kubectl
 curl -LO https://dl.k8s.io/release/v1.37.1/bin/linux/amd64/kubectl.sha512
-echo "$(cat kubectl.sha512)  kubectl" | sha512sum --check     # kubectl: OK   (TWO spaces)
-sha512sum kubectl $(which kubectl)                      # downloaded vs installed
+echo "$(cat kubectl.sha512)  kubectl" | sha512sum --check     # 1. download genuine? → kubectl: OK   (TWO spaces)
+sha512sum kubectl $(which kubectl)                      # 2. prints both hashes → identical = installed is genuine too
+echo "$(cat kubectl.sha512)  $(which kubectl)" | sha512sum --check   # shortcut: installed vs official hash directly → /usr/bin/kubectl: OK
 ```
+- Step 1 compares the downloaded **binary** with the official **checksum file** (`kubectl.sha512` = only the hash text). Step 2 compares downloaded vs installed. The shortcut skips both and checks the installed binary straight against the official hash.
+- The `.sha512` must be for the **same version** as the installed binary (`kubectl version --client`), else `FAILED` without any tampering.
 - `sha512sum file` only **prints** a hash (you compare by eye). `--check` compares for you → OK/FAILED. The `.sha512` file holds only the hash, so build `<hash>  <file>` yourself.
 - `file kubectl` must say `ELF 64-bit` — HTML means a wrong URL.
 - Any version works via `dl.k8s.io/release/vX.Y.Z/bin/linux/amd64/<binary>`.
