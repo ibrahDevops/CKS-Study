@@ -1209,6 +1209,19 @@ tcpdump -ni $(ip route show default | awk '{print $5}') udp port 51871 -c 5   # 
 
 **Not encrypted:** pods on the **same node** · node-to-node host traffic (`NodeEncryption: Disabled`) · plain inside the node (root can sniff) · no workload identity.
 
+**Optional — also encrypt node-to-node host traffic** (beta; control-plane nodes excluded by default — check the docs):
+```bash
+cilium upgrade --reuse-values --set encryption.nodeEncryption=true
+k -n kube-system rollout restart ds/cilium && k -n kube-system rollout status ds/cilium
+k -n kube-system exec ds/cilium -- cilium-dbg status | grep Encryption   # NodeEncryption: Enabled
+```
+| Traffic | `encryption.enabled` | + `nodeEncryption` |
+|---|---|---|
+| pod → pod on another node | ✅ | ✅ |
+| node → node (host processes), pod → remote node IP | ❌ | ✅ |
+| pod → pod on the same node | ❌ | ❌ |
+Exam: curriculum asks for **pod-to-pod** → `encryption.enabled` + `encryption.type=wireguard` is what counts.
+
 **Traps:** `--set Encryption=true` / `encryption.enable=true` are **silently ignored** — Helm values are case-sensitive and nested: `encryption.enabled=true` + `encryption.type=wireguard`. Check the ConfigMap, then restart `ds/cilium` only.
 
 **mTLS concept:** both sides present certificates signed by a shared CA; a mesh issues and rotates them. Sidecars redirect traffic with iptables → need `capabilities.add: ["NET_ADMIN"]` (per container).
