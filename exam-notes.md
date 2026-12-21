@@ -33,7 +33,7 @@
 
 - [0. Foundations](#0-foundations)
 - [1. Cluster Setup (15%)](#1-cluster-setup-15)
-  - [1.1 NetworkPolicies](#11-networkpolicies) · [1.2 Secure Ingress (TLS)](#12-secure-ingress-tls) · [1.3 Node metadata protection](#13-node-metadata-protection) · [1.4 CIS benchmark (kube-bench)](#14-cis-benchmark-kube-bench) · [1.5 Verify platform binaries](#15-verify-platform-binaries) · [1.6 GUI elements / Dashboard](#16-gui-elements--dashboard)
+  - [1.1 NetworkPolicies](#11-networkpolicies) · [1.2 Secure Ingress (TLS)](#12-secure-ingress-tls) · [1.3 Node metadata protection](#13-node-metadata-protection) · [1.3b CiliumNetworkPolicy (egress + egressDeny)](#13b-ciliumnetworkpolicy-egress--egressdeny) · [1.4 CIS benchmark (kube-bench)](#14-cis-benchmark-kube-bench) · [1.5 Verify platform binaries](#15-verify-platform-binaries) · [1.6 GUI elements / Dashboard](#16-gui-elements--dashboard)
 - [2. Cluster Hardening (15%)](#2-cluster-hardening-15)
   - [2.1 RBAC](#21-rbac) · [2.2 Users & certificates (CSR API)](#22-users--certificates-csr-api) · [2.3 ServiceAccounts](#23-serviceaccounts) · [2.4 Restrict API access](#24-restrict-api-access) · [2.5 Upgrade Kubernetes](#25-upgrade-kubernetes)
 - [3. System Hardening (10%)](#3-system-hardening-10)
@@ -313,6 +313,84 @@ spec:
 k run meta --image=curlimages/curl --restart=Never -it --rm -- sh -c 'T=$(curl -s -m3 -X PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 60"); echo "token: [$T]"'
 # token: []  ✅ blocked
 ```
+
+---
+
+### 1.3b CiliumNetworkPolicy (egress + egressDeny)
+
+**Why:** Cilium's own policy kind — adds **deny rules** and **identity-based** selectors that a normal NetworkPolicy doesn't have. killer.sh mock: block pods from a metadata server on one port, keep everything else.
+Docs: `docs.cilium.io/en/stable/security/policy/language/` → Ctrl+F `toEndpoints`, `toCIDR`, `toEntities`, `Deny Policies`.
+
+```yaml
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: default
+  namespace: metadata-access
+spec:
+  endpointSelector:
+    matchLabels: {}                 # all pods in the namespace
+  egress:                           # each "-" = separate rule → OR
+  - toCIDR:
+    - 0.0.0.0/0                     # outside world
+  - toEndpoints:
+    - {}                            # pods in the SAME namespace
+  - toEndpoints:
+    - matchLabels:
+        io.kubernetes.pod.namespace: kube-system   # pods in kube-system (covers DNS)
+  egressDeny:                       # deny ALWAYS wins over allow
+  - toCIDR:
+    - 192.168.100.21/32
+    toPorts:                        # same "-" element → AND: this IP AND this port
+    - ports:
+      - port: "9055"
+        protocol: TCP
+```
+
+**Rules**
+| Rule | Meaning |
+|---|---|
+| each `-` under `egress:` / `egressDeny:` | separate rule → **OR** |
+| keys inside one `-` (`toCIDR` + `toPorts`) | **AND** |
+| any `egress` rule exists | everything else in that direction is denied (like NetworkPolicy) |
+| `egressDeny` vs `egress` | **deny wins**; denied traffic can't be re-allowed |
+| same key twice in one `-` (two `toEndpoints:`) | YAML keeps only the **last** → rule silently lost |
+
+**Wrong version** (two `-` under egressDeny) = deny the IP **OR** the port → blocks far too much:
+```yaml
+  egressDeny:
+  - toCIDR: [192.168.100.21/32]
+  - toPorts: [{ports: [{port: "9055", protocol: TCP}]}]
+```
+
+**Selectors — Cilium identities**
+| Target | Selector |
+|---|---|
+| pods, same namespace | `toEndpoints: [{}]` |
+| pods, other namespace | `toEndpoints: [{matchLabels: {io.kubernetes.pod.namespace: <ns>}}]` |
+| outside world (IPs) | `toCIDR: [x.x.x.x/y]` or `toEntities: [world]` |
+| the node the pod runs on | `toEntities: [host]` |
+| other cluster nodes | `toEntities: [remote-node]` |
+| everything in the cluster | `toEntities: [cluster]` |
+
+> ⚠️ **`0.0.0.0/0` ≠ everything.** It only matches the **world** identity. Pods, the own node (`host`) and other nodes (`remote-node`) are separate identities. In my lab the "metadata server" ran on the worker → `toCIDR: 0.0.0.0/0` did **not** allow port 9099 until I added `- toEntities: [host, remote-node]`.
+
+**Test (from inside a pod!)**
+```bash
+k -n metadata-access exec deploy/pod1 -- curl -s -m3 http://<ip>:9055                 # blocked (exit 28 = timeout)
+k -n metadata-access exec deploy/pod1 -- curl -s -m3 http://<ip>:9099                 # allowed
+k -n metadata-access exec deploy/pod1 -- nslookup kubernetes.default.svc.cluster.local  # FQDN — Alpine nslookup ignores search domains (NXDOMAIN ≠ blocked)
+k -n metadata-access exec deploy/pod1 -- curl -s -m3 -o /dev/null -w "%{http_code}\n" google.com   # 301
+k -n metadata-access exec deploy/pod1 -- curl -s -m3 <pod2-IP>                        # same namespace
+k -n metadata-access get cnp default -o yaml | grep -A16 "egress:"                     # check the "-" structure (describe hides it)
+```
+
+**My mistakes**
+| Mistake | Fix |
+|---|---|
+| kube-system rule with `k8s-app: kube-dns` too | task said whole **namespace** → namespace label only |
+| ran `nslookup` / `curl google` on the master | test **inside** the pod (`k exec … --`) |
+| read NXDOMAIN as "blocked" | reply came from 10.96.0.10 → DNS reachable; use the FQDN |
 
 ---
 
