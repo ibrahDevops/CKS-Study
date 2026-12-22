@@ -1690,6 +1690,35 @@ Useful fields: `%evt.time %user.name %proc.name %proc.cmdline %container.id %con
 
 **After every rule edit:** `systemctl restart falco-modern-bpf` → read the startup log for `LOAD_ERR` / `Invalid`. A broken rule file does **not** stop Falco — it silently keeps the old rules (`Critical Falco internal: hot restart failure`).
 
+**killer.sh Q16 — custom rules + log file** (my mock solution)
+```yaml
+- rule: Custom Rule 1                      # name EXACTLY as in the task (spaces)
+  desc: containers accessing /etc/kubernetes on the host
+  condition: container and fd.name startswith /etc/kubernetes
+  output: "custom_rule_1 file=%fd.name container=%container.id"
+  priority: WARNING
+
+- rule: Custom Rule 2
+  desc: processes doing kill syscalls
+  condition: syscall.type = kill
+  output: "custom_rule_2 event_signal=%evt.arg.sig event_pid=%evt.arg.pid container=%container.id"
+  priority: INFO
+```
+| Task word | Condition |
+|---|---|
+| "all **containers** that…" | add `container` (else the host's kubelet reading /etc/kubernetes floods the log) |
+| "all **processes** that…" | no `container` filter → host + containers |
+| "path **starts with**" | `fd.name startswith /etc/kubernetes` (`fd.directory =` misses subdirs like `pki/`) |
+| `{{FILEPATH}}` / `{{CONTAINER_ID}}` | `%fd.name` / `%container.id` |
+
+**Run Falco manually for N seconds → log file**
+```bash
+systemctl stop falco-modern-bpf                 # only ONE Falco (exam: `systemctl stop falco`)
+timeout 40 falco > /course/16/logs              # alerts = stdout → file; startup msgs = stderr → screen
+grep -c custom_rule_1 /course/16/logs; grep -c custom_rule_2 /course/16/logs   # both > 0
+```
+(Nothing on screen during the run is normal — alerts are going into the file.)
+
 **JSON output** (rule name in every alert): `json_output: true` in **falco.yaml** (not the rules file) → restart →
 ```bash
 journalctl -u falco-modern-bpf -o cat -n 20 | grep '^{' | jq -r '"\(.priority) \(.rule)"'
