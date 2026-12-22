@@ -528,7 +528,22 @@ k auth can-i delete secrets --as system:serviceaccount:default:accessor   # SA f
 k api-resources --namespaced=false                                # cluster-scoped kinds
 ```
 
-**Traps:** `get` ≠ `list` (`k get secrets` = list → Forbidden with only `get`; `k get secret s1` works) · binding names are unique per namespace (`k get rolebinding <n>` first).
+**Same permissions in several namespaces (now + "future" ones)** → one ClusterRole + one RoleBinding per ns (killer.sh preview):
+```bash
+k create clusterrole gianna-create --verb=create --resource=pods,deployments
+for ns in security restricted internal; do k -n $ns create rolebinding gianna-create --clusterrole=gianna-create --user=gianna; done
+k auth can-i create pods --as gianna -n default      # no → not cluster-wide
+```
+
+**Traps**
+| Mistake | Correct |
+|---|---|
+| "can never read Secret contents" but role has `list` secrets | `list` returns full objects (`k get secrets -o yaml`) → remove `secrets` from **list/get/watch** |
+| `k create clusterrole … --user=gianna` → `auth info "gianna" does not exist` | roles have **no subject**; `--user` there = kubeconfig flag. Users only go on **bindings** |
+| `k edit` adds `deployments` under `apiGroups: [""]` → still `no` | Deployments are group **`apps`** → let `k create … --resource=` set groups |
+| `--resources=` / `--force` on create | `--resource=a,b` · no `--force` → delete + recreate |
+| `get` ≠ `list` | `k get secrets` = list → Forbidden with only `get`; `k get secret s1` works |
+| binding name exists | names unique per ns → `k get rolebinding <n>` first |
 
 ---
 
@@ -695,6 +710,7 @@ systemctl status <PID>           # which unit owns the PID → service; "session
 dpkg -S <binary-name>            # which package owns it (search by NAME: Ubuntu 24.04 merged /bin and /usr/bin)
 ```
 Then: service → `systemctl disable --now <unit>` · plain process → `kill <PID>` · "remove it" → `apt purge <pkg>`.
+**"Kill the miner and delete the binary"** (killer.sh preview, ~2 min): don't know the node → `ss -tlnp | grep 6666` on master, then worker → `ls -l /proc/<PID>/exe` → `kill -9 <PID>; rm <path>` → re-check `ss`. `dpkg -S` = "no path found" is **expected** (dropped binaries belong to no package) — don't dig further. Container process: `exe` path is inside the container → real file `/proc/<PID>/root/<path>`; `(deleted)` = file gone, just kill.
 In `ss`: `0.0.0.0:` / `*:` = reachable from outside; `127.0.0.1:` = localhost only.
 
 **Services**
@@ -982,6 +998,8 @@ k run nginx --image=nginx -n prod
 ```bash
 k create secret generic db-creds --from-literal=user=admin --from-literal=pass='S3cret!'   # single quotes: ! = bash history
 k get secret db-creds -o jsonpath='{.data.pass}' | base64 -d
+k -n security patch secret vault-token -p '{"stringData":{"password":"newpass1"}}'   # change a value, no base64 needed
+echo -n 'value' | base64                     # -n! without it a newline is encoded (ends in "Cg==") → app gets "value\n"
 ```
 ```yaml
 spec:
@@ -1786,11 +1804,14 @@ Restart the apiserver to reload the policy: `mv /etc/kubernetes/manifests/kube-a
 **Investigation — who deleted secret `db-pass`?**
 ```bash
 grep db-pass audit.log | grep '"verb":"delete"' | jq '{who: .user.username, as: .impersonatedUser.username, time: .requestReceivedTimestamp, why: .annotations."authorization.k8s.io/reason"}'
-# everything one identity did with secrets:
-jq -c 'select(.user.username=="system:serviceaccount:default:sneaky" or .impersonatedUser.username=="system:serviceaccount:default:sneaky") | select(.objectRef.resource=="secrets") | {verb, name: .objectRef.name, code: .responseStatus.code}' audit.log
+# which secrets in ns security did SA p.auster access? (killer.sh preview) — exact match, any verb:
+jq -r 'select(.user.username=="system:serviceaccount:security:p.auster" and .objectRef.resource=="secrets" and .objectRef.namespace=="security") | "\(.verb) \(.objectRef.name)"' audit.log
 # exam shortcut: grep filters, jq only formats
-grep sneaky audit.log | grep secrets | jq -c '{verb, name: .objectRef.name, code: .responseStatus.code}'
+grep p.auster audit.log | grep secrets | jq -c '{who: .user.username, verb, ns: .objectRef.namespace, name: .objectRef.name}'
 ```
+Then change only those: `k -n security patch secret <name> -p '{"stringData":{"password":"new1"}}'`.
+- `grep p.auster` also matches **`p.austerix`**, other namespaces → read `who`/`ns` or use the exact jq.
+- A **`list`** on secrets = **all** secrets in that ns were exposed → change all of them.
 - `user.username` = the **real** actor · `impersonatedUser.username` = identity used via `--as` (RBAC checked this one) → report both.
 - Verbs: `get list watch create update patch delete` (not "deleted"). Codes: `200` OK · `201` Created · `403` denied attempt.
 - Useful fields: `objectRef.{resource,namespace,name}`, `sourceIPs`, `userAgent`, `responseStatus.code`.
