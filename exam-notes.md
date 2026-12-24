@@ -407,6 +407,12 @@ k apply -f https://raw.githubusercontent.com/aquasecurity/kube-bench/main/job-ma
 docker run --pid=host -v /etc:/etc:ro -v /var:/var:ro -v /root/.kube:/root/.kube:ro -t aquasec/kube-bench:latest run --targets=master
 kube-bench run --targets master --check 1.2.18      # single check (binary)
 ```
+| Target | Run on | Checks |
+|---|---|---|
+| `kube-bench run --targets master` | control plane | 1.x apiserver, controller-manager, scheduler, file perms |
+| `kube-bench run --targets node` | **each worker** (ssh there) | 4.x kubelet config + file perms |
+| `--targets etcd` / `controlplane` / `policies` | control plane | 2.x etcd · 3.x auth/audit · 5.x RBAC/PSS |
+No `--master`/`--node` flags. Old syntax `kube-bench master` / `kube-bench node` (no `run`) still works on older versions. Filter: `… | grep -A3 FAIL` · `--check 4.2.1,4.2.2`.
 
 **Fixes I did**
 | Check | Fix |
