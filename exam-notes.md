@@ -1780,6 +1780,34 @@ grep -c custom_rule_1 /course/16/logs; grep -c custom_rule_2 /course/16/logs   #
 ```
 (Nothing on screen during the run is normal — alerts are going into the file.)
 
+**killer.sh Q2 pattern — find pod → scale down / fix rule → collect logs**
+```bash
+falco -U 2>/dev/null | grep -i "passwd\|Package management"      # -U = unbuffered; pod/ns already in alert (k8s_pod_name=…, k8s_ns_name=…)
+grep -n -B40 "opened for reading by non-trusted" /etc/falco/falco_rules.yaml | grep "rule:" | tail -1   # rule NAME from alert TEXT
+timeout 25 falco -U 2>/dev/null | grep "Package management" > /tmp/falco.log; wc -l /tmp/falco.log
+# → copy lines into the file on the host the task names (vi + paste, or scp)
+k -n <ns> scale deploy <name> --replicas 0                         # LAST, after logs are collected
+```
+Change only priority/output of a default rule → `falco_rules.local.yaml` (never edit `falco_rules.yaml`):
+```yaml
+- rule: Read sensitive file untrusted      # exact name — "…trusted after startup" is a different rule!
+  priority: CRITICAL
+  override:
+    priority: replace
+```
+Rules in `/etc/falco/rules.d/*.yaml` are loaded too (falco.yaml `rules_files`). Same list/macro name there = replaces the default (e.g. `sensitive_file_names` + `/etc/passwd`).
+
+**Q2 traps (drills)**
+| Mistake | Fix |
+|---|---|
+| scaled down first → `Events detected: 0` in the log | task order = work order: collect logs, **then** scale |
+| log saved on the worker / in `~` | path **and host** from the task (`/course/2/falco.log` on master) |
+| output `%evt.time %container.id …` when task said `time,container-id,…` | copy separators exactly → `%evt.time,%container.id,%container.name,%user.name` |
+| overrode "Read sensitive file **trusted after startup**" | alert said **non-trusted** → find rule name from alert text |
+| Ctrl+C after ~15 s ("at least 30 s") | `timeout 35` |
+| `crictl ps <id>` → help page | `crictl ps --id <id>` — but not needed, alert has pod + ns |
+| `Command ' grep' not found` | non-breaking space after `\|` (Mac Option key) → retype the space |
+
 **JSON output** (rule name in every alert): `json_output: true` in **falco.yaml** (not the rules file) → restart →
 ```bash
 journalctl -u falco-modern-bpf -o cat -n 20 | grep '^{' | jq -r '"\(.priority) \(.rule)"'
