@@ -1544,20 +1544,57 @@ apiserver (backup first):
 
 ### 5.6 SBOM
 
-**Why:** a machine-readable list of every package + version in an image → "are we affected by CVE-X / package Y?" without re-pulling images.
+**Why:** a machine-readable list of every package + version in an image → "are we affected by CVE-X / package Y?" without re-pulling images. Docs allowed: `kubernetes-sigs.github.io/bom/cli-reference` (+ `--help`).
 
+**The commands** (always full paths from the task, always `--format`)
 ```bash
-trivy image --format cyclonedx --output nginx.cdx.json nginx:1.27-alpine     # CycloneDX
-trivy image --format spdx-json --output nginx.spdx.json nginx:1.27-alpine    # SPDX
-trivy sbom -q -s CRITICAL nginx.cdx.json                                     # scan the SBOM (generating doesn't scan)
-jq -r '.components[] | "\(.name) \(.version)"' nginx.cdx.json | grep -i ssl    # CycloneDX
-jq -r '.packages[] | "\(.name) \(.versionInfo)"' nginx.spdx.json | grep -i ssl # SPDX
-bom generate --image <img> --format json --output x.spdx.json && bom document outline x.spdx.json   # k8s-sigs bom
+# bom (k8s-sigs) — SPDX only
+bom generate --image registry.k8s.io/kube-apiserver:v1.31.0 --format json --output /course/1/sbom1.json   # SPDX-JSON
+bom generate --image nginx:1-alpine --output /course/1b/sbom.spdx                                          # SPDX tag-value (default)
+bom generate --dirs /course/1c/app --format json --output /course/1c/app.json                              # a directory, not an image
+bom document outline /course/1b/sbom.spdx > /course/1b/outline.txt                                         # tree view of packages
+
+# trivy — generate SBOM from an image
+trivy image -q --format cyclonedx --output /course/1/sbom2.json <img>                       # CycloneDX (NO vulns by default)
+trivy image -q --format cyclonedx --scanners vuln --output /course/1c/cdx-vuln.json <img>   # CycloneDX + vulnerabilities
+trivy image -q --format spdx-json --output /course/1b/etcd.json <img>                       # SPDX-JSON
+
+# trivy — scan an existing SBOM (SPDX or CycloneDX, auto-detected)
+trivy sbom -q --format json --output /course/1/sbom_check_result.json /course/1/sbom_check.json     # result as JSON
+trivy sbom -q -s HIGH,CRITICAL --ignore-unfixed --output /course/1c/critical.txt <sbom>              # table (default) + filters
+```
+
+**Format names — the trap** (same meaning, different spelling per tool)
+| Task says | bom | trivy |
+|---|---|---|
+| SPDX tag-value (text) | `--format tag-value` (default) | `--format spdx` |
+| SPDX-JSON | `--format json` | `--format spdx-json` |
+| CycloneDX | ❌ not supported | `--format cyclonedx` |
+| scan result as JSON | — | `--format json` (default = **table**!) |
+
+**Useful flags:** `-q` hide INFO noise · `-s HIGH,CRITICAL` severity filter · `--ignore-unfixed` only CVEs with a fix · `--scanners vuln` (needed for vulns in CycloneDX).
+
+**Query an SBOM for a package version**
+```bash
+jq -r '.packages[] | select(.name=="libssl1.1") | .versionInfo' sbom.spdx.json     # SPDX-JSON
+jq -r '.components[] | select(.name=="libssl1.1") | .version' sbom.cdx.json          # CycloneDX
 ```
 | | CycloneDX (OWASP) | SPDX (Linux Foundation) |
 |---|---|---|
 | packages | `.components[].version` | `.packages[].versionInfo` |
-| trivy | `--format cyclonedx` | `--format spdx-json` / `spdx` |
+| starts with | `"bomFormat": "CycloneDX"` | `"spdxVersion": "SPDX-2.3"` / `SPDXVersion:` (tag-value) |
+
+**Verify every file (5 s):** `head -3 <file>` → `{` for JSON, right format name. Scan result: `grep '"ArtifactType"' <file>`.
+
+**My mistakes (mock #2 + drills)**
+| Mistake | Fix |
+|---|---|
+| `trivy sbom … --output x.json` → table in a .json file (lost the point) | `--format json` — file extension doesn't set the format |
+| `trivy --format spdx` for "SPDX-JSON" | `spdx-json` (`spdx` = tag-value) |
+| `bom --format spdx-json` | bom only knows `json` / `tag-value` |
+| `output=/path` (no dashes) → `accepts 1 arg(s), received 2` | `--output` — missing `--` = stray positional arg |
+| relative `--output sbom1.json` | full path; you'll be in another dir after ssh |
+| CycloneDX "with vulnerabilities" had none | `--scanners vuln` |
 
 ---
 
