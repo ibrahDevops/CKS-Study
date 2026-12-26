@@ -965,7 +965,10 @@ capsh --decode=a80425fb                       # hex → capability names (apt in
 
 **Why:** built-in admission (replaced PodSecurityPolicy, removed 1.25). Switched on **per namespace by label** — nothing to install. Docs: "Enforce Pod Security Standards with Namespace Labels".
 
-`pod-security.kubernetes.io/<mode>=<level>`
+```
+pod-security.kubernetes.io/<MODE>=<LEVEL>                # MODE = enforce | warn | audit
+pod-security.kubernetes.io/<MODE>-version=<vX.YY|latest> # pin, e.g. enforce-version=v1.37
+```
 
 | Level | Blocks |
 |---|---|
@@ -993,6 +996,26 @@ k run nginx --image=nginx -n prod
 - PSA checks only **at creation** → existing pods keep running; delete/recreate (or `rollout restart`) to see violations.
 - **Deployment trap:** with `enforce`, the Deployment is created but its ReplicaSet can't create pods → `k get events --sort-by=.lastTimestamp | tail` / `k describe rs`.
 - Label key is `pod-security.kubernetes.io/` (not `pod.security/...`); the mode goes in the **key**, the level in the **value**.
+- **No `Events:` in `describe rs`** → reason is also in `k -n <ns> get rs -o jsonpath='{.items[*].status.conditions[*].message}'` or `k -n <ns> get events | grep -i forbidden`.
+- Remove a wrong label: `k label ns <ns> <key>-` (e.g. a bogus `enforce-1.37` is silently ignored).
+
+**killer.sh Q4 pattern**
+```bash
+k label ns team-rose pod-security.kubernetes.io/enforce=baseline
+k -n team-rose delete pod <pod> --force --grace-period 0
+k -n team-rose get events | grep -i forbidden > /course/4/logs        # only the event lines
+grep -c "violates PodSecurity" /course/4/logs
+```
+
+**Drill mistakes**
+| Mistake | Fix |
+|---|---|
+| `describe rs > logs` (whole output) | write only the event/reason lines (`grep -i forbidden`) |
+| `enforce-1.37: "1.37"` | `enforce-version=v1.37` |
+| expected enforce to stop the running bad pod | enforce never evicts → delete pod / scale to 0 |
+| wrote **pod** names when asked for **Deployment** names | `api-77b67d99d8-ll92f` → `api` (or `ownerReferences`) |
+| edited a compliant Deployment nobody asked about | touch only what the task names |
+| first `delete pod` hangs (`sleep infinity`) | `--force --grace-period 0` |
 - Cluster-wide default: `PodSecurityConfiguration` inside an `AdmissionConfiguration` + `--admission-control-config-file` (+ mount). Namespace labels override it.
 
 ---
