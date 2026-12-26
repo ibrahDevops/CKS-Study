@@ -1372,6 +1372,21 @@ CMD ["/home/appuser/app"]
 | KubeLinter | best-practice lint of YAML/Helm | fixed + configurable checks |
 | conftest | **your own** Rego policies on YAML/JSON/Dockerfile | Rego, package `main` |
 
+**Manual review — credential exposure** (killer.sh Q3: write filenames with issues)
+```bash
+tail -n +1 /course/3/files/* | less        # ALL files with "==> name <==" headers (cat shows no names)
+grep -rniE 'pass|token|secret|key|cred|auth|ARG|hostPath' /course/3/files   # safety net after reading
+```
+| Issue ❌ | Fine ✅ (decoys) |
+|---|---|
+| `ENV`/`ARG` with a secret in a Dockerfile (`docker history`) | `RUN --mount=type=secret` |
+| `COPY secret` → `RUN rm secret` (layer keeps it) · `COPY credentials`/`id_rsa` | multi-stage: secret only in build stage, final copies just the binary |
+| token in URL (`https://user:token@…`) · `.npmrc` written in a layer | `secretKeyRef` / `envFrom: secretRef` / secret volume `readOnly` |
+| plain `value:` password · secret in `args`/flags · in annotations · in probe `httpHeaders` | projected SA token with `expirationSeconds` · `automountServiceAccountToken: false` |
+| password in a **ConfigMap** | root / privileged / allowPrivilegeEscalation (= "no concern") |
+| `echo`/`cat`/`env` of a secret in `command` → logs | |
+| hostPath to `/etc/kubernetes/pki`, `/etc/kubernetes`, `/var/lib/kubelet`, `~/.kube` | |
+
 **kubesec**
 ```bash
 docker run -i kubesec/kubesec:512c5e0 scan /dev/stdin < pod.yaml      # or: kubesec scan pod.yaml
@@ -1952,6 +1967,7 @@ k get events -A --sort-by=.lastTimestamp | tail
 k explain pod.spec.securityContext --recursive | less
 k apply --dry-run=server -f x.yaml                                # validate against the API
 python3 -c "import yaml;yaml.safe_load(open('f.yaml'))" && echo YAML-OK
+tail -n +1 /path/*                                                # print many files, each with a ==> name <== header
 systemctl cat kubelet                                             # unit + drop-ins (config paths)
 ```
 
