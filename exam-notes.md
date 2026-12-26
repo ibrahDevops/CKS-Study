@@ -162,6 +162,43 @@ ingress:
 | Custom namespace label (`ns: x`) | Anyone who can label namespaces can copy it → use `kubernetes.io/metadata.name` |
 | Test pod created without `-n` | Landed in `default` → wrong result |
 
+**"Satisfy the existing policy" / "don't change that namespace" = add LABELS, not policies** (killer.sh Q5)
+Traffic is blocked at the **receiver's ingress**. A sender-side egress policy can only restrict, never open it — and with no egress policy the sender may already send. So: read the receiver's rules → give the source pod/ns the labels they ask for.
+```bash
+k -n team-ivy-private get netpol api-private-access -o yaml | grep -E 'api-access|port:|tier|monitoring'   # label ↔ port pairs
+k -n team-ivy-gateway edit deploy gateway-v1        # spec.template.metadata.labels: api-access-operation: "true"
+k label ns team-oak-web tier=frontend               # rule wants a namespace label
+```
+| Rule element | You must add |
+|---|---|
+| `- podSelector: {role: client}` (+ `namespaceSelector: {}`) | pod label on the **Deployment template** (not the running pod) |
+| `- namespaceSelector: {monitoring: "true"}` | namespace label on the source ns |
+| `namespaceSelector` + `podSelector` in **one** `-` | **both** (AND) |
+
+**Egress-only-to-X policy** (create exactly the one asked, nothing more)
+```yaml
+spec:
+  podSelector: {matchLabels: {app: web}}
+  policyTypes: [Egress]
+  egress:
+  - to:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: team-oak-db}}
+      podSelector: {matchLabels: {app: db}}          # same "-" → only db pods in that ns
+    ports: [{protocol: TCP, port: 5432}]
+  - to:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+    ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]   # DNS if the test uses names
+```
+
+**Drill mistakes (Q5)**
+| Mistake | Fix |
+|---|---|
+| created egress policies for parts that only needed labels | receiver ingress decides → labels; delete extras (`k get netpol -A` at the end) |
+| extra policy allowing all pods in target ns | policies OR together → broader rule wins → "overly permissive" fail |
+| `matchLabels: kubernetes.io/metadata.name=team-x` | YAML uses `key: value` (`=` is CLI syntax) |
+| stray text line above `apiVersion` → `mapping values are not allowed` | `k apply --dry-run=client -f x.yaml` before applying |
+| `ports` in the namespace-egress policy "just in case" | only what's asked; port limits come from the receiver's labels/rules |
+
 **Verify**
 ```bash
 k describe netpol <name> -n <ns>         # quick overview (rules separated by ----------)
