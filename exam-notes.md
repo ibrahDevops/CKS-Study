@@ -35,7 +35,7 @@
 - [1. Cluster Setup (15%)](#1-cluster-setup-15)
   - [1.1 NetworkPolicies](#11-networkpolicies) · [1.2 Secure Ingress (TLS)](#12-secure-ingress-tls) · [1.3 Node metadata protection](#13-node-metadata-protection) · [1.3b CiliumNetworkPolicy (egress + egressDeny)](#13b-ciliumnetworkpolicy-egress--egressdeny) · [1.4 CIS benchmark (kube-bench)](#14-cis-benchmark-kube-bench) · [1.5 Verify platform binaries](#15-verify-platform-binaries) · [1.6 GUI elements / Dashboard](#16-gui-elements--dashboard)
 - [2. Cluster Hardening (15%)](#2-cluster-hardening-15)
-  - [2.1 RBAC](#21-rbac) · [2.2 Users & certificates (CSR API)](#22-users--certificates-csr-api) · [2.3 ServiceAccounts](#23-serviceaccounts) · [2.4 Restrict API access](#24-restrict-api-access) · [2.5 Upgrade Kubernetes](#25-upgrade-kubernetes)
+  - [2.1 RBAC](#21-rbac) · [2.2 Users & certificates (CSR API)](#22-users--certificates-csr-api) · [2.3 ServiceAccounts](#23-serviceaccounts) · [2.4 Restrict API access](#24-restrict-api-access) · [2.4b KubeletConfiguration the kubeadm way](#24b-kubeletconfiguration-the-kubeadm-way-killersh-q7) · [2.5 Upgrade Kubernetes](#25-upgrade-kubernetes)
 - [3. System Hardening (10%)](#3-system-hardening-10)
   - [3.1 Reduce the host attack surface](#31-reduce-the-host-attack-surface) · [3.2 Kernel modules](#32-kernel-modules) · [3.3 AppArmor](#33-apparmor) · [3.4 seccomp](#34-seccomp)
 - [4. Minimize Microservice Vulnerabilities (20%)](#4-minimize-microservice-vulnerabilities-20)
@@ -524,6 +524,21 @@ sha512sum kube-apiserver /proc/<PID>/root/usr/local/bin/kube-apiserver   # ident
 ```
 `/proc/<PID>/root/` = the container's filesystem as the process sees it (also used in 6.2). kubelet runs on the host → `sha512sum $(which kubelet)`.
 
+**killer.sh Q6 — "delete binaries in folder X that don't match these hashes"**
+```bash
+cd /course/6/binaries && awk '{print $2"  "$1}' ../verified-hashes | sha512sum --check    # file "name hash" → all at once
+for b in kubeadm kubelet; do echo "$(cat $b.sha512)  $b"; done | sha512sum --check         # official .sha512 files next to binaries
+echo "<hash from task text>  /course/6/binaries/kubelet" | sha512sum --check                # hashes only in the task text
+```
+Delete everything not `OK`.
+
+| Trap | Meaning |
+|---|---|
+| given hash contains a non-hex char (`o` for `0`) → `no properly formatted checksum lines` / `improperly formatted` | can't match → **mismatch → delete** |
+| task names a folder | touch **only** files in that folder — I once deleted the cluster's running binaries via `/proc/<pid>/exe` 😬 |
+| `/proc/<pid>/exe` | only when the task says "running binary" (then: same version as the checksum? `kubelet --version` on that node) |
+| `echo file.sha512 file` / `cat file.sha512 binary` | sends the filename / binary bytes → use `"$(cat file.sha512)  file"` |
+
 ---
 
 ### 1.6 GUI elements / Dashboard
@@ -694,6 +709,33 @@ k label node cks-worker x=y                                   # allowed
 k label node cks-worker node-restriction.kubernetes.io/x=y    # Forbidden: restricted prefix
 unset KUBECONFIG
 ```
+
+---
+
+### 2.4b KubeletConfiguration the kubeadm way (killer.sh Q7)
+
+**Why:** "so new nodes get it too" = change the cluster **template**, not just a node file. Docs: "Reconfiguring a kubeadm cluster" → *Applying kubelet configuration changes* (search `kubeadm upgrade node phase kubelet-config`).
+
+```
+ConfigMap kube-system/kubelet-config   ← template (used by kubeadm join / upgrade)
+        ▼  kubeadm upgrade node phase kubelet-config   (on EACH node)
+/var/lib/kubelet/config.yaml           ← node file
+        ▼  systemctl restart kubelet                    (on EACH node)
+running kubelet                        ← /configz shows this
+```
+```bash
+k -n kube-system edit cm kubelet-config          # add under data.kubelet, camelCase: containerLogMaxSize: 5Mi / containerLogMaxFiles: 3
+kubeadm upgrade node phase kubelet-config        # master, then ssh worker and repeat   (--dry-run first if unsure)
+grep -E "containerLog|tlsMin" /var/lib/kubelet/config.yaml
+systemctl restart kubelet                        # both nodes — else "kubelet uses updated config" fails
+k get --raw /api/v1/nodes/<node>/proxy/configz | jq '.kubeletconfig | {containerLogMaxSize, containerLogMaxFiles, tlsMinVersion, streamingConnectionIdleTimeout}'
+```
+| Trap | Fix |
+|---|---|
+| forgot `systemctl restart kubelet` | kubelet reads config.yaml only at start → 2 checks lost |
+| `tls-min-version: …` in the ConfigMap → `W… strict decoding error: unknown field` but "successfully upgraded" | config file = **camelCase** (`tlsMinVersion`), CLI flags = kebab-case (`--tls-min-version`). Field silently dropped → read W/E lines + grep the result |
+| edited only `/var/lib/kubelet/config.yaml` | lost on next join/upgrade → ConfigMap first |
+| `curl … > file` saved nothing | errors go to stderr → `> file 2>&1` (`-sS` hides progress meter) |
 
 ---
 
