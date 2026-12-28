@@ -687,6 +687,20 @@ k config delete-context jane && k config delete-user jane # cleanup = 2 entries 
 | `--embed-certs` on `set-context` | belongs on `set-credentials` · `--raw` belongs on `config view` |
 | `could not stat client-certificate file` | typo in the path (`jane-crt`) → `ls` first |
 | `users[0]` assumed admin | select by name: `jsonpath='{.users[?(@.name=="kubernetes-admin")].user.client-key-data}'` |
+| `base64 jane.csr` pasted into `request:` → multi-line → invalid | `base64 -w0 jane.csr` or `base64 jane.csr \| tr -d "\n"` (plain base64 wraps every 76 chars) — **lost a point in mock #2** |
+| forgot `expirationSeconds` → `REQUESTEDDURATION <none>`, cert valid 1 year | `spec.expirationSeconds: 86400` → check `k get csr` shows `24h` / `openssl x509 -in x.crt -noout -enddate` |
+| "how is jane in group devs?" | from the cert's `O=devs` — no group object exists |
+
+**Groups in RBAC:** `k -n team-blue create rolebinding devs-pods --role=devs-pods --group=devs` · test: `k auth can-i list pods -n team-blue --as jane --as-group devs` (`--as` alone doesn't know the cert groups) · `k auth whoami --context jane@kubernetes` → `Groups: [devs system:authenticated]`
+
+**killer.sh Q9 pattern** (given CSR yamls)
+```bash
+k apply -f csr-a.yaml && k certificate approve <a>
+k get csr <a> -o jsonpath='{.status.certificate}' | base64 -d > /course/9/a.crt    # "decoded" = PEM (head -1 → BEGIN CERTIFICATE)
+k apply -f csr-b.yaml && k certificate deny <b> && k describe csr <b> > /course/9/b.log
+openssl req -in new.csr -noout -subject                                            # CN → metadata.name
+k apply -f new.csr.yaml --dry-run=server                                           # validate a CSR yaml without creating it
+```
 
 ---
 
