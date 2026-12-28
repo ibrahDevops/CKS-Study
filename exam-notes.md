@@ -412,6 +412,49 @@ spec:
 
 > ⚠️ **`0.0.0.0/0` ≠ everything.** It only matches the **world** identity. Pods, the own node (`host`) and other nodes (`remote-node`) are separate identities. In my lab the "metadata server" ran on the worker → `toCIDR: 0.0.0.0/0` did **not** allow port 9099 until I added `- toEntities: [host, remote-node]`.
 
+**Which pod goes in `endpointSelector`?** = whose door you guard — the **direction word** decides, not word order
+| Task says | endpointSelector | Rule | Other side |
+|---|---|---|---|
+| **outgoing** from X to Y / X must not **reach/send** | X (sender) | `egress` / `egressDeny` | `toEndpoints: Y` / `toEntities` |
+| **incoming** to X from Y / X must not **receive/accept** | X (receiver) | `ingress` / `ingressDeny` | `fromEndpoints: Y` |
+"Deployment X" → check its real pod labels first: `k get deploy -n <ns> -o custom-columns=N:.metadata.name,L:.spec.template.metadata.labels`
+
+**Layer 3 / 4 / 7** (killer.sh says "create a Layer 3 policy…")
+| Layer | = | Fields |
+|---|---|---|
+| L3 | **who** (no ports) | `to/fromEndpoints`, `toCIDR`, `toEntities` |
+| L4 | who + **port/protocol** | + `toPorts` (TCP/UDP) or **`icmps`** (Cilium docs file ICMP under L4) |
+| L7 | who + port + **content** | `toPorts.rules.http` / `rules.dns` |
+
+**Deny ping (ICMP)** — no ports, so `icmps` instead of `toPorts`:
+```yaml
+  egressDeny:
+  - toEndpoints: [{matchLabels: {type: database}}]
+    icmps:
+    - fields:
+      - {type: 8, family: IPv4}              # 8 = EchoRequest (ping)
+      - {type: EchoRequest, family: IPv6}
+```
+**Mutual authentication** — one extra key next to `from/toEndpoints` in the same `-` (needs Cilium + SPIRE; without it the traffic is dropped):
+```yaml
+  ingress:
+  - fromEndpoints: [{matchLabels: {role: ops}}]
+    authentication:
+      mode: "required"
+```
+**Other namespace** (Cilium uses pod identity labels): `io.kubernetes.pod.namespace: team-outside` — not `kubernetes.io/metadata.name` (that's a namespace label).
+**Field names without docs:** `k explain cnp.spec.egress --recursive | less` · `k explain cnp.spec.ingress.authentication`
+
+**Q8 drill mistakes**
+| Mistake | Fix |
+|---|---|
+| selector on the wrong pod (ingress on the sender) | incoming → receiver · outgoing → sender |
+| `kubernetes.io/metadata.name: <ns>` in `fromEndpoints` | `io.kubernetes.pod.namespace: <ns>` |
+| policy created in the other namespace | task says "in Namespace X" → all policies there |
+| copied file kept `name: q2` → would overwrite q2 | check `metadata.name` after copy |
+| "ping must still work" → added `icmps` to the deny / an extra `egress` allow | deny task = only the deny; untouched traffic stays as is. Extra `egress:` without default-allow = default-deny for everything else |
+| `icmps` placed under `fromEndpoints[]` → `unknown field …fromEndpoints[1].icmps` | `icmps` sits beside `toEndpoints`/`fromEndpoints`, same indent |
+
 **Test (from inside a pod!)**
 ```bash
 k -n metadata-access exec deploy/pod1 -- curl -s -m3 http://<ip>:9055                 # blocked (exit 28 = timeout)
