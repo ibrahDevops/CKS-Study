@@ -646,6 +646,18 @@ k auth can-i create pods --as gianna -n default      # no → not cluster-wide
 | `get` ≠ `list` | `k get secrets` = list → Forbidden with only `get`; `k get secret s1` works |
 | binding name exists | names unique per ns → `k get rolebinding <n>` first |
 
+**Hack Secrets / privilege escalation (killer.sh Q12)** — "this user shouldn't read secrets, find the values anyway". Always start with `k auth can-i --list`, then use whatever verb you *do* have:
+
+| What the user CAN do | How to read the secret | Why it works |
+|---|---|---|
+| `pods get/list` + **`pods/exec`** | exec into a pod that **mounts** the secret (volume) or has it as **env**: `k exec <pod> -- cat /path` / `-- env` | the secret is already inside that pod |
+| exec into a pod whose **SA** can read secrets | `TOKEN=$(cat /var/run/secrets/kubernetes.io/serviceaccount/token); curl -s --cacert .../ca.crt -H "Authorization: Bearer $TOKEN" https://kubernetes.default/api/v1/namespaces/<ns>/secrets/<name>` | pod inherits its SA's RBAC |
+| **`pods create`** (no exec needed) | create a pod that **mounts** the secret as a volume and prints it, `restartPolicy: Never`, read via `k logs` | mounting a secret isn't checked against *your* RBAC — the kubelet resolves it. `create pods` ≈ read any secret in the ns |
+| **`impersonate`** on serviceaccounts/users/groups | `k get secret <n> -o yaml --as=system:serviceaccount:<ns>:<sa>` | you become a SA that can read secrets |
+| `secrets get` with **resourceNames: [x]** | only that one: `k get secret x -o yaml` | scoped get |
+
+Traps: `--as=foo` impersonates a **user** `foo`; a SA needs `--as=system:serviceaccount:<ns>:<sa>`. API server is **https** only (`http://kubernetes.default` returns nothing). curl lives in `curlimages/curl`, not busybox/nginx. No `pods/exec` → use `k logs` + `restartPolicy: Never`. Query each secret **by name** (grep order ≠ which secret).
+
 ---
 
 ### 2.2 Users & certificates (CSR API)
