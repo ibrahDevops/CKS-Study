@@ -1487,6 +1487,43 @@ Exam: curriculum asks for **pod-to-pod** → `encryption.enabled` + `encryption.
 
 **mTLS concept:** both sides present certificates signed by a shared CA; a mesh issues and rotates them. Sidecars redirect traffic with iptables → need `capabilities.add: ["NET_ADMIN"]` (per container).
 
+**Istio (killer.sh Q10)** — docs: `istio.io/latest/docs` (allowed) → search `PeerAuthentication` / "Sidecar Injection". Offline: `k explain peerauthentication.spec`.
+
+*Sidecar injection for a whole namespace (current + future pods)*
+```bash
+k label ns team-sedum istio-injection=enabled            # future pods (mutating webhook at pod CREATE)
+k -n team-sedum rollout restart deploy                   # current Deployments (+ sts / ds if any)
+k -n team-sedum get pod debug -o yaml > p.yaml && k replace -f p.yaml --force --grace-period 0   # bare pods: recreate
+k -n team-sedum get pod                                   # every pod 2/2 (app + istio-proxy)
+```
+Revision installs use `istio.io/rev=<rev>` instead · pod annotation `sidecar.istio.io/inject: "false"` = skipped.
+
+*mTLS STRICT + exception*
+```yaml
+apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata: {name: default, namespace: team-sedum}   # no selector = whole namespace (in istio-system = mesh-wide)
+spec:
+  mtls: {mode: STRICT}
+---
+apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata: {name: two-permissive, namespace: team-sedum}
+spec:
+  selector: {matchLabels: {app: two}}               # the RECEIVER that must still accept plaintext
+  mtls: {mode: PERMISSIVE}
+```
+- PeerAuthentication = what a workload **accepts inbound** (server side). Exception goes on the **receiver**, never on the client.
+- Precedence: workload (`selector`) > namespace (`default`) > mesh (`istio-system`).
+- STRICT test from a pod **without** sidecar → `curl: (56) Recv failure: Connection reset by peer`. PERMISSIVE → normal answer. Meshed pod → mTLS both ways, works in both modes.
+- Save curl errors: no `-it` + `> file 2>&1` (with `-it` the TTY merges stderr into stdout).
+
+| Drill mistake | Fix |
+|---|---|
+| exception put on the client (`app: one`) | inbound policy → selector = receiver (`two`) |
+| two docs with the same `metadata.name` | second overwrites first — one resource per name |
+| forgot bare pods after labeling ns | label only affects new pods → restart deploy + recreate bare pods |
+
 ---
 
 ## 5. Supply Chain Security (20%)
