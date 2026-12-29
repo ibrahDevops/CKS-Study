@@ -18,7 +18,7 @@
 
 - 2 hours · 15–20 hands-on tasks · pass mark **67%** · one free retake · CKA required.
 - 2 killer.sh sessions included (36 h each) → use them in the last 1–2 weeks.
-- Allowed docs: kubernetes.io + the docs of in-scope tools (Falco, Trivy, AppArmor, Cilium, Gatekeeper…). **Know where each YAML example lives — copy and adapt, don't type from memory.**
+- Allowed docs (LF list, Dec 2026): `kubernetes.io/docs` + `/blog` · `falco.org/docs` · `kubernetes-sigs.github.io/bom/cli-reference` · `etcd.io/docs` · `kubernetes.github.io/ingress-nginx` · `docs.cilium.io` · `istio.io/latest/docs`. **Not** Trivy, AppArmor, Gatekeeper → use `--help`, `k explain <crd>` and this guide. No external links from inside the docs. **Know where each YAML example lives — copy and adapt, don't type from memory.**
 
 ### Exam habits (from every review)
 1. **Copy names exactly** from the task (pod, policy, constraint names). A typo = 0 points for the task.
@@ -1250,6 +1250,31 @@ k get secret db-creds -o jsonpath='{.data.pass}' | base64 -d   # API still retur
 | `no matching prefix found` / `corrupt object`, controller-manager CrashLoop, pods `failed to sync configmap cache` | **My incident:** I encrypted `configmaps` too, then changed the config → unreadable objects → apiserver can't list them → whole cluster breaks. Fix: `identity` **first** + old key **second** for configmaps → restart apiserver → `k get cm -A -o json \| k replace -f -` → `systemctl restart kubelet` on both nodes |
 
 Production: key sits in plain text on the master → use a **KMS** provider instead of aescbc.
+
+**killer.sh Q11 — read a Secret directly from etcd**
+```bash
+grep etcd /etc/kubernetes/manifests/kube-apiserver.yaml          # cert paths if unsure
+etcdctl --cacert /etc/kubernetes/pki/etcd/ca.crt --cert /etc/kubernetes/pki/etcd/server.crt \
+  --key /etc/kubernetes/pki/etcd/server.key get /registry/secrets/team-daisy/database-access
+# → select the printed output, copy, then: vi /course/11/etcd-secret-content → i → paste → :wq
+echo -n Y29uZmlkZW50aWFs | base64 -d > /course/11/database-password   # decoded value, no newline
+cat -A /course/11/database-password                                  # no "$" at the end = no newline
+```
+- **Copy-paste, not `>`**: `>` writes raw protobuf incl. invisible control bytes → checker rejected it (mock #2 lost point). Paste keeps only printable text.
+- etcd stores Secret data **unencoded** inside protobuf (base64 is only the API view) → readable unless encrypted at rest.
+- `ETCDCTL_API=3` is the default now — no need to set it.
+
+**Verify every Secret of a namespace is encrypted**
+```bash
+for s in $(k -n team-daisy get secret -o name | cut -d/ -f2); do echo -n "$s: "; etcdctl --cacert /etc/kubernetes/pki/etcd/ca.crt --cert /etc/kubernetes/pki/etcd/server.crt --key /etc/kubernetes/pki/etcd/server.key get /registry/secrets/team-daisy/$s | grep -a -c "k8s:enc:aescbc"; done
+# 1 = encrypted · 0 → k -n team-daisy get secret -o json | k replace -f -
+```
+| Drill mistake | Fix |
+|---|---|
+| `etcdctl … > file` | copy-paste the terminal output into vi |
+| `echo value > file` → trailing newline | `echo -n` / decode base64 (`cat -A` to check) |
+| copied the docs EncryptionConfiguration unchanged (`configmaps`, `pandas.awesome.bears.example`) | docs example = template → keep only what the task asks (`secrets`); extra configmaps = my cluster-breaking incident above |
+| edited `enc.yaml`, nothing changed | apiserver reads it at start → move manifest out/in (a changed file isn't watched) |
 
 ---
 
