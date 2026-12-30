@@ -1912,6 +1912,30 @@ strace -f -cw -p $(pgrep -x etcd)          # -p attach · -f all threads · Ctrl
 Reading a line: `openat(AT_FDCWD, "/", O_RDONLY|O_DIRECTORY) = 3` → name(args) = result (fd 3, or `-1 ENOENT`). fd 0/1/2 = stdin/stdout/stderr.
 Idle server = mostly waiting (`futex`, `epoll_pwait`, `nanosleep`). **Suspicious:** `execve` of shells/tools, `connect` to unknown IPs, `openat` on `/etc/shadow`, secrets, SA tokens.
 
+**killer.sh Q14 — "find the Pod whose process uses syscall X, scale its Deployment to 0".** This is **strace on the node**, NOT Falco — "find the process / which syscall" = strace/ps. (My mock loss: saw "syscall" and reached for Falco.) Falco = continuous *rules*; strace = inspect *one running process now*.
+```bash
+# 1. which node + which pods
+k -n <ns> get pod -o wide
+ssh <node>; sudo -i
+# 2. pod → container → host PID  (crictl)
+crictl pods --name <deploy>                       # POD ID (Ready)
+crictl ps --pod <POD_ID>                           # CONTAINER ID
+crictl inspect <CTR_ID> | grep -A1 args            # confirm the process/args
+crictl inspect <CTR_ID> | grep pid                 # use the BIG number (host PID), not "pid": 1 (in-container)
+#    or straight to PID:  ps aux | grep <procname>
+# 3. check the syscall  (strace → STDERR!)
+timeout 5 strace -p <HOST_PID> -f 2>&1 | grep -c 'kill('     # >0 = offender · -f follows the "sleep & kill $!" child
+# 4. scale the parent Deployment
+k -n <ns> scale deploy <name> --replicas 0
+```
+| Trap (mock) | Fix |
+|---|---|
+| saw "syscall" → used Falco | "find the process" = strace/ps on the node |
+| `strace -p PID \| grep kill` → empty | strace writes **stderr** → `2>&1 \| grep` |
+| used `pid: 1` from crictl inspect | that's in-container; strace needs the **host** PID (the big one) |
+| scaled only the first suspect | task says "Pod**(s)**" → strace **every** Deployment, scale only those that fire the syscall |
+| `crictl ps <id>` → help page | filter flags: `crictl ps --pod <id>` / `crictl pods --name <x>` / `crictl ps --name <x>` |
+
 ---
 
 ### 6.2 /proc investigation
