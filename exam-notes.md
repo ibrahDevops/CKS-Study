@@ -658,6 +658,33 @@ k auth can-i create pods --as gianna -n default      # no → not cluster-wide
 
 Traps: `--as=foo` impersonates a **user** `foo`; a SA needs `--as=system:serviceaccount:<ns>:<sa>`. API server is **https** only (`http://kubernetes.default` returns nothing). curl lives in `curlimages/curl`, not busybox/nginx. No `pods/exec` → use `k logs` + `restartPolicy: Never`. Query each secret **by name** (grep order ≠ which secret).
 
+**RBAC operator debugging (killer.sh Q13)** — "operator crashes, add missing RBAC until it runs without permission errors / restarts":
+```bash
+k -n <ns> logs <pod>                 # read the FORBIDDEN / "cannot list X in group Y" line
+# add EXACTLY that one permission → pod restarts on its own → read the next error (loop, don't guess all upfront)
+k -n <ns> delete pod <pod>           # force a quick restart instead of waiting for backoff
+```
+Scope each permission minimally — the rule that cost 5/6 in the mock:
+| Permission | Resource scope | Binding |
+|---|---|---|
+| namespaced resource (pods, configmaps, deployments/scale) in ONE ns | namespaced | **Role + RoleBinding** |
+| cluster-scoped resource (nodes, CSRs, PVs) | cluster | **ClusterRole + ClusterRoleBinding** |
+| namespaced resource across ALL ns | — | ClusterRole + ClusterRoleBinding |
+
+**Special verbs that `can-i list` can't reveal — and the exact rules** (these were my mock losses):
+```bash
+# approve CSRs (NOT a verb on certificatesigningrequests!)
+#  rule 1: update on certificatesigningrequests/approval
+#  rule 2: approve on signers, resourceNames: [the signerName]
+# mint tokens for a SA:
+k -n <ns> create role token-minter --verb=create --resource=serviceaccounts/token --resource-name=<sa>
+k -n <ns> create rolebinding token-minter --role=token-minter --serviceaccount=<ns>:<operator-sa>
+```
+- `--resource-name=<x>` on `k create role/clusterrole` scopes the rule to one named object (minimal). Can't mix a named and an un-named rule in one imperative command → use an apply/yaml for that (e.g. the CSR approver, which needs `/approval` un-named + `signers` named).
+- Subresources in a rule: write `resource/subresource` → `deployments/scale`, `certificatesigningrequests/approval`, `serviceaccounts/token`.
+- `--serviceaccount=<ns>:<name>` on a binding = subject kind ServiceAccount, that ns+name.
+- **Test with the real action, not `can-i`**: `k -n <ns> create token <sa> --as=system:serviceaccount:<ns>:<op>` (mint), or the operator's own live API call. `k auth can-i` can give stale/wrong answers on a flaky cluster — a successful live request is the truth.
+
 ---
 
 ### 2.2 Users & certificates (CSR API)
