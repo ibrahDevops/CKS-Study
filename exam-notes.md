@@ -785,6 +785,26 @@ Least privilege: one SA per app · never give rights to `default` · RoleBinding
 
 **`--anonymous-auth=false` trap:** the apiserver's `/livez` `/readyz` probes are **anonymous** → 401 → restart loop (rising ATTEMPT in `crictl ps`, controller-manager CrashLoop). Fix: remove the flag; proper way = `AuthenticationConfiguration` allowing anonymous only for `/livez`, `/readyz`, `/healthz`.
 
+**Apiserver TLS hardening (killer.sh Q15)** — manifest `/etc/kubernetes/manifests/kube-apiserver.yaml` (backup to **~/**, never the manifests dir):
+```yaml
+    - --tls-min-version=VersionTLS13                                            # or VersionTLS12
+    - --tls-cipher-suites=TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384   # comma, NO spaces
+```
+Verify (apiserver restarts itself — `watch crictl ps` until ATTEMPT stops rising):
+```bash
+grep advertise /etc/kubernetes/manifests/kube-apiserver.yaml                    # the curl/s_client target IP
+curl --tls-max 1.2 --tlsv1.2 -k https://<ip>:6443 > /course/15/curl.log 2>&1    # min=1.3 → "tlsv1 alert protocol version" (2>&1 or log is empty!)
+echo | openssl s_client -connect <ip>:6443 -tls1_2 2>/dev/null | grep -E "Protocol|Cipher"   # negotiated version + cipher
+k get --raw /readyz                                                             # ok
+```
+| Trap | Fix |
+|---|---|
+| apiserver flag vs kubelet config | **CLI = kebab** `--tls-min-version` · **config file = camelCase** `tlsMinVersion` (value `VersionTLS12/13` both) |
+| cipher list separator | comma, no spaces: `A,B` |
+| `curl > log` empty | errors → stderr → `> log 2>&1` |
+| config uses `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`, openssl shows `ECDHE-RSA-AES128-GCM-SHA256` | same cipher, IANA name vs OpenSSL name — don't panic |
+| edited manifest, apiserver gone | typo/bad value → `crictl logs` + `/var/log/pods/...apiserver...`, restore backup from ~/ |
+
 **Manual API request with kubeconfig certs**
 ```bash
 k config view --raw -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > ca
