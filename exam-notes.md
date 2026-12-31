@@ -871,8 +871,14 @@ kubeadm upgrade plan && kubeadm upgrade apply v1.37.1
 apt-mark unhold kubelet kubectl && apt-get install -y kubelet=1.37.1-1.1 kubectl=1.37.1-1.1 && apt-mark hold kubelet kubectl
 systemctl daemon-reload && systemctl restart kubelet
 k uncordon cks-master
-# worker: same, but "kubeadm upgrade node" instead of "upgrade apply" (drain/uncordon from the master)
+# worker (from master: k drain cks-worker --ignore-daemonsets --delete-emptydir-data ; then ssh + sudo -i):
+#   apt-mark unhold kubeadm && apt-get install -y kubeadm=1.37.4-1.1 && apt-mark hold kubeadm
+#   kubeadm upgrade node                       # NODE, not "apply"
+#   apt-mark unhold kubelet kubectl && apt-get install -y kubelet=1.37.4-1.1 kubectl=1.37.4-1.1 && apt-mark hold kubelet kubectl
+#   systemctl daemon-reload && systemctl restart kubelet
+#   (from master) k uncordon cks-worker
 ```
+If both minor repos are already enabled (killer.sh/this lab show `.../v1.36/deb` and `.../v1.37/deb` both `Hit`), **skip the `sed`** — `apt-cache madison kubeadm` already lists the target. Order that matters: kubeadm → `upgrade apply` (cp) / `upgrade node` (worker) → kubelet+kubectl → restart → uncordon.
 
 **Traps**
 - `apt-get update` → `403 Forbidden ... v1.38/deb/InRelease` = that minor doesn't exist (pkgs.k8s.io answers 403, not 404). The keyring filename contains the minor too (`1-37`).
