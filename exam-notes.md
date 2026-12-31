@@ -1640,6 +1640,30 @@ CMD ["/home/appuser/app"]
 
 **Trap — `chmod a-w` not `444`:** on a directory `x` = permission to enter. `444` removes `x` → nobody can read files in `/etc`. `a-w` keeps `r-x`.
 
+**killer.sh Q16 — "improve this image, tag v2, make the Deployment use it".** "Edit existing lines, add none":
+```dockerfile
+FROM alpine:3.4           -> alpine:3.22                           # 1. new base tag
+RUN apk add vim curl nginx=1.10.3-r0  -> apk add vim nginx>=1.18.0 # 2. drop ONLY curl (keep vim)  3. change =ver to >=1.18.0
+USER root                 -> USER myuser                          # 4. non-root (the user/group line already exists)
+```
+Then the FULL chain (forgetting the last two lost me 3/6):
+```bash
+cd /course/16/image
+cp Dockerfile Dockerfile.bak
+podman build -t registry.killer.sh:5000/image-verify:v2 .        # run podman as candidate, NOT root
+podman run <img>:v2                                              # test — running as non-root nginx throws a write perm error = EXPECTED (proves USER myuser)
+podman push <img>:v2
+k -n team-maple set image deploy/image-verify <container>=registry.killer.sh:5000/image-verify:v2
+k -n team-maple get deploy image-verify -o jsonpath='{.spec.template.spec.containers[0].image}'
+```
+| Trap | Fix |
+|---|---|
+| finished editing Dockerfile = done | NO — build + push + `k set image` on the Deployment (the actual deliverable) |
+| "not installing curl" → deleted the whole RUN line | edit the line, remove only `curl`, keep vim/others (no new/removed lines) |
+| nginx `=1.10.3-r0` | change operator too: `>=1.18.0` |
+| nginx perm error on `podman run` | expected — it proves it runs as myuser, don't revert to root |
+| ran podman as root | task says run as `candidate` |
+
 ---
 
 ### 5.2 Static analysis (kubesec, KubeLinter, conftest)
